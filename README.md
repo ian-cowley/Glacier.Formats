@@ -1,11 +1,14 @@
+![Glacier.Formats Banner](assets/banner.jpg)
+
 # Glacier.Formats
 
 [![NuGet CI](https://github.com/ian-cowley/Glacier.Formats/actions/workflows/publish-nuget.yml/badge.svg)](https://github.com/ian-cowley/Glacier.Formats/actions/workflows/publish-nuget.yml)
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)
+![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)
 ![NativeAOT](https://img.shields.io/badge/NativeAOT-Compatible-brightgreen.svg)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Formats` is a zero-dependency columnar serialization and encoding library for .NET 10. It provides Parquet v1 reading and writing with pure C# Snappy compression, Glacier Compact Columnar IPC v1 streaming, SIMD FastLanes bit-unpacking, and hardware-accelerated CRC-32C checksums.
+`Glacier.Formats` is a zero-dependency columnar serialization and encoding library for .NET 10+. It provides Parquet v1 reading and writing with pure C# Snappy compression, Glacier Compact Columnar IPC v1 streaming, SIMD FastLanes bit-unpacking, and hardware-accelerated CRC-32C checksums.
 
 ---
 
