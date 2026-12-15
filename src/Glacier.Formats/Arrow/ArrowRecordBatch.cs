@@ -26,6 +26,8 @@ public sealed class ArrowColumn
     public ReadOnlyMemory<byte> OffsetsBuffer { get; }
     /// <summary>Gets the primary column value buffer.</summary>
     public ReadOnlyMemory<byte> DataBuffer { get; }
+    /// <summary>Gets child columns for nested types (<see cref="ArrowTypeId.Struct"/>, <see cref="ArrowTypeId.List"/>, <see cref="ArrowTypeId.Map"/>).</summary>
+    public IReadOnlyList<ArrowColumn> Children { get; }
 
     /// <summary>
     /// Initializes a new <see cref="ArrowColumn"/>.
@@ -43,6 +45,21 @@ public sealed class ArrowColumn
         ReadOnlyMemory<byte> nullBitmap,
         ReadOnlyMemory<byte> offsetsBuffer,
         ReadOnlyMemory<byte> dataBuffer)
+        : this(field, length, nullCount, nullBitmap, offsetsBuffer, dataBuffer, null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new <see cref="ArrowColumn"/> with optional nested child columns.
+    /// </summary>
+    public ArrowColumn(
+        ArrowField field,
+        int length,
+        int nullCount,
+        ReadOnlyMemory<byte> nullBitmap,
+        ReadOnlyMemory<byte> offsetsBuffer,
+        ReadOnlyMemory<byte> dataBuffer,
+        IReadOnlyList<ArrowColumn>? children)
     {
         Field = field ?? throw new ArgumentNullException(nameof(field));
         if (length < 0) throw new ArgumentOutOfRangeException(nameof(length), length, "Column length cannot be negative.");
@@ -54,6 +71,7 @@ public sealed class ArrowColumn
         NullBitmap = nullBitmap;
         OffsetsBuffer = offsetsBuffer;
         DataBuffer = dataBuffer;
+        Children = children is { Count: > 0 } ? new List<ArrowColumn>(children) : [];
     }
 
     /// <summary>
@@ -134,11 +152,40 @@ public sealed class ArrowColumn
         return bytes.IsEmpty ? string.Empty : Encoding.UTF8.GetString(bytes);
     }
 
+    /// <summary>Returns the (Start, Count) element range for a <see cref="ArrowTypeId.List"/> or <see cref="ArrowTypeId.Map"/> entry at <paramref name="index"/>.</summary>
+    public (int Start, int Count) GetListRange(int index)
+    {
+        if ((uint)index >= (uint)Length) throw new ArgumentOutOfRangeException(nameof(index));
+        if (OffsetsBuffer.IsEmpty) return (0, 0);
+        ReadOnlySpan<int> offsets = MemoryMarshal.Cast<byte, int>(OffsetsBuffer.Span);
+        int start = offsets[index];
+        int end = offsets[index + 1];
+        return (start, end - start);
+    }
+
+    /// <summary>Returns the raw byte span for a <see cref="ArrowTypeId.FixedSizeBinary"/> entry at <paramref name="index"/>.</summary>
+    public ReadOnlySpan<byte> GetFixedBytes(int index)
+    {
+        if ((uint)index >= (uint)Length) throw new ArgumentOutOfRangeException(nameof(index));
+        int width = Field.EffectiveByteWidth;
+        if (width <= 0) return GetBytes(index);
+        return DataBuffer.Span.Slice(checked(index * width), width);
+    }
+
     /// <summary>Returns the raw byte span for the variable-length entry at row <paramref name="index"/>.</summary>
     public ReadOnlySpan<byte> GetBytes(int index)
     {
         if ((uint)index >= (uint)Length) throw new ArgumentOutOfRangeException(nameof(index));
         if (OffsetsBuffer.IsEmpty) return ReadOnlySpan<byte>.Empty;
+
+        if (Field.DataType.Id is ArrowTypeId.LargeUtf8 or ArrowTypeId.LargeBinary)
+        {
+            ReadOnlySpan<long> largeOffsets = MemoryMarshal.Cast<byte, long>(OffsetsBuffer.Span);
+            long s64 = largeOffsets[index];
+            long e64 = largeOffsets[index + 1];
+            int l64 = checked((int)(e64 - s64));
+            return DataBuffer.Span.Slice(checked((int)s64), l64);
+        }
 
         ReadOnlySpan<int> offsets = MemoryMarshal.Cast<byte, int>(OffsetsBuffer.Span);
         if ((uint)(index + 1) >= (uint)offsets.Length)
@@ -200,6 +247,48 @@ public sealed class ArrowColumn
             }
         }
 
+        if (Field.DataType.Id == ArrowTypeId.Struct)
+        {
+            var slicedChildren = new ArrowColumn[Children.Count];
+            for (int c = 0; c < Children.Count; c++)
+            {
+                slicedChildren[c] = Children[c].Slice(offset, length);
+            }
+            return new ArrowColumn(Field, length, slicedNullCount, slicedNullBitmap, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty, slicedChildren);
+        }
+
+        if (Field.DataType.Id is ArrowTypeId.List or ArrowTypeId.Map)
+        {
+            if (OffsetsBuffer.IsEmpty || Children.Count == 0)
+            {
+                return new ArrowColumn(Field, length, slicedNullCount, slicedNullBitmap, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty, Children);
+            }
+
+            ReadOnlySpan<int> offsets = MemoryMarshal.Cast<byte, int>(OffsetsBuffer.Span);
+            int childStart = offsets[offset];
+            int childEnd = offsets[offset + length];
+            int childLen = checked(childEnd - childStart);
+
+            ReadOnlyMemory<byte> slicedOffsets;
+            if (childStart == 0)
+            {
+                slicedOffsets = OffsetsBuffer.Slice(0, checked((length + 1) * sizeof(int)));
+            }
+            else
+            {
+                byte[] newOffsetsBytes = GC.AllocateUninitializedArray<byte>(checked((length + 1) * sizeof(int)));
+                Span<int> newOffsets = MemoryMarshal.Cast<byte, int>(newOffsetsBytes.AsSpan());
+                for (int i = 0; i <= length; i++)
+                {
+                    newOffsets[i] = offsets[offset + i] - childStart;
+                }
+                slicedOffsets = newOffsetsBytes;
+            }
+
+            ArrowColumn slicedChild = Children[0].Slice(childStart, childLen);
+            return new ArrowColumn(Field, length, slicedNullCount, slicedNullBitmap, slicedOffsets, ReadOnlyMemory<byte>.Empty, [slicedChild]);
+        }
+
         if (Field.DataType.Id == ArrowTypeId.Utf8 || Field.DataType.Id == ArrowTypeId.Binary)
         {
             if (OffsetsBuffer.IsEmpty)
@@ -249,7 +338,7 @@ public sealed class ArrowColumn
             return new ArrowColumn(Field, length, slicedNullCount, slicedNullBitmap, ReadOnlyMemory<byte>.Empty, slicedBits);
         }
 
-        int elemSize = Field.DataType.ByteWidth;
+        int elemSize = Field.EffectiveByteWidth;
         if (elemSize == 0)
         {
             return new ArrowColumn(Field, length, slicedNullCount, slicedNullBitmap, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty);

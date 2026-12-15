@@ -1,79 +1,84 @@
-# Tutorial 01: Getting Started with Glacier.Formats
+# Tutorial 01: Getting Started with Glacier.Formats (`v2.0.0`)
 
-This tutorial shows how to build an `ArrowRecordBatch` in pure C#, write and read it as Snappy-compressed Parquet v1, stream it over Glacier Compact IPC v1, and verify checksums with `Crc32c`.
+This walkthrough constructs an `ArrowRecordBatch`, writes and prunes a Parquet v2 file (`Zstd` + `DATA_PAGE_V2` + `DELTA_BINARY_PACKED` + `BYTE_STREAM_SPLIT` + Bloom filter), exchanges data over standard Apache Arrow `ARROW1` IPC, and runs FastLanes SIMD bit-unpacking.
 
-## Prerequisites
+## Step 1: Add the Package
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download)
-
-## Step 1: Create a Project and Install Glacier.Formats
-
-```bash
-dotnet new console -n FormatsQuickstart
-cd FormatsQuickstart
-dotnet add package Glacier.Formats
+```xml
+<ItemGroup>
+  <PackageReference Include="Glacier.Formats" Version="2.0.0" />
+</ItemGroup>
 ```
 
-If developing against a local repository clone:
-
-```bash
-dotnet add reference ../Glacier.Formats/src/Glacier.Formats/Glacier.Formats.csproj
-```
-
-## Step 2: Write and Read a Parquet File
-
-Build an `ArrowSchema` and `ArrowColumn` from contiguous unmanaged-layout bytes, then round-trip through `ParquetWriter` and `ParquetReader`:
+## Step 2: Build an `ArrowRecordBatch`
 
 ```csharp
 using System.Runtime.InteropServices;
 using Glacier.Formats.Arrow;
+using Glacier.Formats.Encoding;
+using Glacier.Formats.Hashing;
 using Glacier.Formats.Parquet;
 
-var idField = new ArrowField("id", ArrowType.Int32, isNullable: false);
-var scoreField = new ArrowField("score", ArrowType.Double, isNullable: false);
-var schema = new ArrowSchema([idField, scoreField]);
+var schema = new ArrowSchema([
+    new ArrowField("id", ArrowType.Int32, isNullable: false),
+    new ArrowField("score", ArrowType.Double, isNullable: false)
+]);
 
-int[] ids = [1, 2, 3, 4];
-double[] scores = [98.5, 87.25, 91.0, 99.75];
+int[] ids = [10, 20, 30, 40, 50, 60, 70, 80];
+double[] scores = [98.5, 87.25, 91.0, 99.75, 84.5, 92.25, 88.0, 95.5];
 
-var idCol = new ArrowColumn(idField, ids.Length, 0, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty,
-    MemoryMarshal.AsBytes(ids.AsSpan()).ToArray());
-var scoreCol = new ArrowColumn(scoreField, scores.Length, 0, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty,
-    MemoryMarshal.AsBytes(scores.AsSpan()).ToArray());
-
-var batch = new ArrowRecordBatch(schema, ids.Length, [idCol, scoreCol]);
-ParquetWriter.WriteFile("scores.parquet", batch, CompressionCodec.Snappy);
-
-ArrowRecordBatch loaded = ParquetReader.ReadFile("scores.parquet");
-Console.WriteLine($"Loaded {loaded.RowCount} rows, first score = {loaded.Columns[1].GetDouble(0)}");
+var batch = new ArrowRecordBatch(schema, ids.Length, [
+    new ArrowColumn(schema.GetField(0), ids.Length, 0, default, default, MemoryMarshal.AsBytes(ids.AsSpan()).ToArray()),
+    new ArrowColumn(schema.GetField(1), scores.Length, 0, default, default, MemoryMarshal.AsBytes(scores.AsSpan()).ToArray())
+]);
 ```
 
-## Step 3: Stream Compact Columnar IPC v1 and Compute CRC-32C
-
-For fast in-process or local disk IPC between Glacier libraries, stream via `ArrowStreamWriter` and `ArrowStreamReader`:
+## Step 3: Write Parquet v2 with Encodings, Page Index & Bloom Filters
 
 ```csharp
-using Glacier.Formats.Hashing;
-
-using var ms = new MemoryStream();
-using (var writer = new ArrowStreamWriter(ms, leaveOpen: true))
+var writeOptions = new ParquetWriteOptions
 {
-    writer.WriteSchema(schema);
-    writer.WriteRecordBatch(batch);
-}
+    Codec = CompressionCodec.Zstd,
+    PageVersion = ParquetPageVersion.V2,
+    Encoding = ParquetColumnEncodingStrategy.DeltaBinaryPacked,
+    ColumnEncodings = new Dictionary<string, ParquetColumnEncodingStrategy>
+    {
+        ["score"] = ParquetColumnEncodingStrategy.ByteStreamSplit
+    },
+    MaxPageRows = 4,
+    RowGroupSize = 4,
+    WritePageIndex = true,
+    WriteBloomFilters = true
+};
 
-byte[] frame = ms.ToArray();
-uint crc = Crc32c.Compute(frame);
-
-ms.Position = 0;
-using var reader = new ArrowStreamReader(ms);
-ArrowSchema readSchema = reader.ReadSchema();
-Console.WriteLine($"Streamed {readSchema.Fields.Count} columns ({frame.Length} bytes, CRC-32C 0x{crc:X8})");
+byte[] parquetBytes = ParquetWriter.WriteToBytes(batch, writeOptions);
 ```
 
-Note that Glacier Compact Columnar IPC v1 uses a compact fixed header layout and is not wire-compatible with Apache Arrow FlatBuffers IPC; use Parquet for cross-tool interchange. You can also run the bundled round-trip demo directly via `dotnet run --project samples/Glacier.Formats.Demo/Glacier.Formats.Demo.csproj -c Release`.
+## Step 4: Inspect Footer & Prune with `ParquetReadOptions`
 
-## Next Steps
+```csharp
+ArrowRecordBatch filtered = ParquetReader.ReadBytes(parquetBytes, new ParquetReadOptions
+{
+    Columns = ["id", "score"],
+    Predicate = ParquetPredicate.Eq("id", ParquetValue.FromInt32(70)),
+    UsePageIndex = true,
+    UseBloomFilters = true
+});
+```
 
-- Read the [User Manual](../manual.md) for nullable RLE columns, `SnappyCodec`, and `FastLanesBitUnpacker`.
-- Inspect [Architecture](../architecture.md) for exact IPC message header byte offsets and SIMD dispatch paths.
+## Step 5: Round-Trip Standard Apache Arrow `ARROW1` IPC
+
+```csharp
+byte[] arrowFile = ApacheArrowIpcWriter.WriteFileToBytes(
+    schema,
+    [batch],
+    new ArrowIpcOptions { Compression = ArrowIpcCompressionCodec.Zstd });
+
+IReadOnlyList<ArrowRecordBatch> decoded = ApacheArrowIpcReader.ReadBytes(arrowFile);
+```
+
+## Step 6: Run the Repository Sample (JIT or Native AOT)
+
+```powershell
+dotnet run --project samples/Glacier.Formats.Demo/Glacier.Formats.Demo.csproj -c Release -p:NuGetAudit=false
+```

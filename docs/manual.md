@@ -1,121 +1,77 @@
-# Glacier.Formats User Manual
+# API & Usage Manual (`v2.0.0`)
 
-This manual documents the four namespaces in `Glacier.Formats` as implemented in `src/Glacier.Formats`.
-
----
-
-## 1. Parquet v1 Reader & Writer (`Glacier.Formats.Parquet`)
-
-### Writing Parquet Files & Buffers
-
-`ParquetWriter` serializes one or more `ArrowRecordBatch` instances (one row group per batch) using `CompressionCodec.Snappy` (default) or `CompressionCodec.Uncompressed`:
-
-```csharp
-using Glacier.Formats.Arrow;
-using Glacier.Formats.Parquet;
-
-ParquetWriter.WriteFile("events.parquet", batch, CompressionCodec.Snappy);
-ParquetWriter.WriteFile("multi_rg.parquet", batches, CompressionCodec.Uncompressed);
-byte[] bytes = ParquetWriter.WriteToBytes(batch);
-```
-
-Supported encodings:
-
-- `PLAIN` value encoding across required and optional (`FieldRepetitionType.Optional`) nullable columns.
-- RLE/bit-packed definition levels (`ParquetRleCodec`).
-- Thrift Compact Protocol (`ThriftCompactWriter` / `ParquetThriftCodec`) for `FileMetaData`, `SchemaElement`, `RowGroup`, and `PageHeader`.
-
-### Reading Parquet Files & Buffers
-
-```csharp
-ArrowRecordBatch single = ParquetReader.ReadFile("events.parquet");
-ArrowRecordBatch fromBytes = ParquetReader.ReadBytes(parquetBytes);
-ArrowRecordBatch fromStream = ParquetReader.ReadStream(seekableStream);
-```
-
-Multi-row-group Parquet files automatically merge across row groups into unified column buffers.
-
-### Pure C# Snappy (`SnappyCodec`)
-
-```csharp
-int maxLen = SnappyCodec.GetMaxCompressedLength(rawSpan.Length);
-byte[] compressed = new byte[maxLen];
-int written = SnappyCodec.Compress(rawSpan, compressed);
-```
-
-`SnappyCodec` uses dynamic power-of-2 hash tables (`stackalloc` up to `4 KB`, `ArrayPool<byte>.Shared` above) and 64-bit unaligned copies.
+`Glacier.Formats` organizes zero-allocation columnar serialization and SIMD primitives across five public namespaces:
+1. `Glacier.Formats.Parquet`
+2. `Glacier.Formats.Parquet.Encodings`
+3. `Glacier.Formats.Arrow`
+4. `Glacier.Formats.Encoding`
+5. `Glacier.Formats.Hashing`
 
 ---
 
-## 2. Glacier Compact Columnar IPC v1 (`Glacier.Formats.Arrow`)
+## 1. Apache Parquet v1 & v2 (`Glacier.Formats.Parquet` & `Glacier.Formats.Parquet.Encodings`)
 
-`Glacier.Formats.Arrow` defines in-memory columnar structures and streaming binary framing. This protocol uses a compact fixed header/descriptor layout instead of FlatBuffers and is **not** wire-compatible with Apache Arrow FlatBuffers IPC.
-
-### Building Schemas & Record Batches
-
-Available `ArrowTypeId` types include `Null`, `Boolean`, `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32`, `UInt32`, `Int64`, `UInt64`, `Float`, `Double`, `Utf8`, `Binary`, `Date32`, `Date64`, `Timestamp`, `Duration`, `Decimal128`, and `Time64`:
-
-```csharp
-var schema = new ArrowSchema([
-    new ArrowField("id", ArrowType.Int32, isNullable: false),
-    new ArrowField("score", ArrowType.Double, isNullable: true)
-]);
-```
-
-Inspect values via `ArrowColumn`:
-
-- `column.IsNull(index)` — Checks the LSB-first `NullBitmap` (`1` = valid, `0` = null).
-- `column.AsSpan<T>()` — Reinterprets fixed-width `DataBuffer` bytes without copying.
-- `column.GetInt32(index)`, `GetInt64`, `GetDouble`, etc. — Little-endian element accessors.
-
-### Streaming I/O (`ArrowStreamWriter` & `ArrowStreamReader`)
-
-```csharp
-using (var writer = new ArrowStreamWriter(stream, leaveOpen: true))
-{
-    writer.WriteSchema(schema);
-    writer.WriteRecordBatch(batch);
-}
-
-using var reader = new ArrowStreamReader(stream);
-ArrowSchema schemaOut = reader.ReadSchema();
-// Call reader.ReadNextRecordBatch() in a loop while reader.HasMoreBatches
-```
-
-Static `ArrowStreamWriter.WriteSchema(IBufferWriter<byte>, ArrowSchema)` also supports `IBufferWriter<byte>` targets.
+### Core Classes & Options
+- **`ParquetWriter`**:
+  - `v1.0.1` overloads: `WriteFile(string, ArrowRecordBatch, CompressionCodec)`, `WriteToBytes(ArrowRecordBatch, CompressionCodec)`, `WriteStream(Stream, IReadOnlyList<ArrowRecordBatch>, CompressionCodec, bool)`.
+  - `v2.0.0` overloads: accept `ParquetWriteOptions` (`WriteFile(..., ParquetWriteOptions)`, `WriteToBytes(..., ParquetWriteOptions)`, `WriteStream(..., IReadOnlyList<ArrowRecordBatch>, ParquetWriteOptions, bool)`).
+- **`ParquetWriteOptions`**:
+  - `Codec`: `Uncompressed`, `Snappy` (default), `Gzip`, `Brotli`, `Lz4`, `Lz4Raw`, `Zstd`.
+  - `PageVersion`: `ParquetPageVersion.V1` (default) or `ParquetPageVersion.V2` (`DATA_PAGE_V2` with uncompressed levels and per-page selective compression).
+  - `Encoding`: `ParquetColumnEncodingStrategy` (`Auto`, `Plain`, `Dictionary`, `DeltaBinaryPacked`, `DeltaByteArray`, `DeltaLengthByteArray`, `ByteStreamSplit`).
+  - `ColumnEncodings`: `IDictionary<string, ParquetColumnEncodingStrategy>?` for per-column overrides.
+  - `MaxPageRows` / `RowGroupSize`: multi-page and multi-row-group splitting (`0` keeps batch boundaries).
+  - `WriteStatistics` (default `true`), `WritePageIndex` (default `true`), `WriteBloomFilters` (default `false`), `BloomFilterFpp` (default `0.01`), `ZstdCompressionLevel` (default `3`), `CreatedBy` (default `"Glacier.Formats 2.0"`).
+- **`ParquetReader`**:
+  - `v1.0.1` overloads: `ReadFile(string)`, `ReadBytes(ReadOnlyMemory<byte>)`, `ReadStream(Stream)`.
+  - `v2.0.0` overloads: `ReadFile(string, ParquetReadOptions?)`, `ReadBytes(ReadOnlyMemory<byte>, ParquetReadOptions?)`, `ReadStream(Stream, ParquetReadOptions?)`.
+  - Inspection & index helpers: `InspectMetadata(string | Stream)`, `ReadColumnIndex(Stream, ColumnChunk)`, `ReadOffsetIndex(Stream, ColumnChunk)`, `ReadBloomFilter(Stream, ColumnChunk)`.
+- **`ParquetReadOptions` & `ParquetPredicate`**:
+  - `Columns`: optional top-level column projection list.
+  - `Predicate`: composable AST via `ParquetPredicate.Eq`, `Neq`, `Gt`, `Gte`, `Lt`, `Lte`, `Between`, `In`, `And`, `Or` with typed literals `ParquetValue.FromInt32`, `FromInt64`, `FromFloat`, `FromDouble`, `FromBoolean`, `FromString`, `FromBytes`.
+  - `UsePageIndex` (default `true`) and `UseBloomFilters` (default `true`) prune row groups and individual pages before decoding.
+- **`ParquetBloomFilter` & Low-Level Encodings**:
+  - `ParquetBloomFilter`: 256-bit Split Block Bloom Filter (`OptimalNumBytes`, `InsertInt32`, `MightContainInt32`, `FromBitset`, and AVX2 `Avx.TestC` probes).
+  - `DeltaBinaryPackedCodec`, `DeltaByteArrayCodec`, `ByteStreamSplitCodec` in `Glacier.Formats.Parquet.Encodings`.
 
 ---
 
-## 3. FastLanes SIMD Bit-Unpacking (`Glacier.Formats.Encoding`)
+## 2. Arrow Memory Model, Compact IPC & Standard Apache Arrow IPC (`Glacier.Formats.Arrow`)
 
-`FastLanesBitUnpacker` unpacks bit-packed integers across 16-lane 32-bit (`1..32`-bit width) and 8-lane 64-bit (`1..64`-bit width) vectors:
+### Data Structures
+- **`ArrowTypeId` / `ArrowType`**:
+  - Primitive types: `Null`, `Boolean`, `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32`, `UInt32`, `Int64`, `UInt64`, `Float16`, `Float`, `Double`, `Utf8`, `Binary`, `LargeUtf8`, `LargeBinary`, `FixedSizeBinary`, `Date32`, `Date64`, `Timestamp`, `Duration`, `Decimal128`, `Time64`.
+  - Nested types: `Struct`, `List`, `Map` (with factory helpers `ArrowField.Struct`, `ArrowField.List`, `ArrowField.Map`, `ArrowField.FixedSizeBinary`, `ArrowField.Decimal`).
+- **`ArrowColumn` & `ArrowRecordBatch`**:
+  - Accessors: `GetInt32`, `GetInt64`, `GetFloat`, `GetDouble`, `GetBoolean`, `GetString`, `GetBytes`, `GetFixedBytes`, `GetListRange`, `IsNull`, plus `Children` for nested `Struct`/`List`/`Map` trees and zero-copy `Slice(offset, length)`.
 
-```csharp
-using Glacier.Formats.Encoding;
+### Compact Columnar IPC (`ArrowStreamWriter` / `ArrowStreamReader`)
+- `ArrowStreamWriter(Stream, bool leaveOpen = false)` emits zero-allocation Compact IPC v1 frames (`GARR`).
+- `ArrowStreamWriter(Stream, ArrowIpcOptions?, bool leaveOpen = false)` writes Compact IPC v2 when `Compression` is `ArrowIpcCompressionCodec.Lz4Frame` or `Zstd` (with configurable `MinSpaceSavings` and `ZstdCompressionLevel`).
+- `ArrowStreamReader` auto-detects v1 and v2 streams transparently.
 
-Span<uint> output16 = stackalloc uint[16];
-FastLanesBitUnpacker.Unpack16(packedBytes, output16, bitWidth: 5);
-
-// Instance API implementing IFastLanesBitUnpacker with optional bit/lane offset:
-FastLanesBitUnpacker.Default.Unpack16Lanes(packedBytes, output16, bitWidth: 5, laneOffset: 16);
-```
-
-For general Parquet RLE/bit-packed streams, `Glacier.Formats.Parquet.VectorizedBitUnpacker` exposes vectorized helpers for page decoding.
+### Standard Apache Arrow FlatBuffers IPC (`ApacheArrowIpcWriter` / `ApacheArrowIpcReader`)
+- **`ApacheArrowIpcWriter`**:
+  - `WriteStream(Stream, ArrowSchema, IReadOnlyList<ArrowRecordBatch>, ArrowIpcOptions? = null)`
+  - `WriteFile(string | Stream, ArrowSchema, IReadOnlyList<ArrowRecordBatch>, ArrowIpcOptions? = null)`
+  - `WriteFileToBytes(ArrowSchema, IReadOnlyList<ArrowRecordBatch>, ArrowIpcOptions? = null)`
+  - Emits standard Apache Arrow FlatBuffers `Schema`, `RecordBatch`, optional `LZ4_FRAME`/`ZSTD` `BodyCompression`, and `ARROW1` random-access file footers.
+- **`ApacheArrowIpcReader`**:
+  - `ReadFile(string)`, `ReadBytes(ReadOnlyMemory<byte>)`, `Read(Stream)` — automatically detects streaming IPC vs `ARROW1` random-access files, handles `DictionaryBatch`, buffer decompression, and nested schemas with zero reflection.
 
 ---
 
-## 4. Castagnoli CRC-32C (`Glacier.Formats.Hashing`)
+## 3. FastLanes SIMD & Bit-Unpacking (`Glacier.Formats.Encoding`)
 
-`Crc32c` computes hardware-accelerated CRC-32C (polynomial `0x82F63B78`) checksums:
+- **`FastLanesBitUnpacker`**:
+  - `Unpack16(ReadOnlySpan<byte> packed, Span<uint> destination, int bitWidth)`: AVX2 / scalar bit-unpacking of 16 32-bit lanes across `1..32` bits (`Unpack16_Vector256` accelerated).
+  - `Unpack8Lanes64(ReadOnlySpan<byte> packed, Span<ulong> destination, int bitWidth)`: AVX2 / scalar bit-unpacking of 8 64-bit lanes across `1..64` bits (`Unpack8_64_Vector256` accelerated).
+- **`VectorizedBitUnpacker`**:
+  - Parquet RLE/Bit-Packed helper supporting `Avx512F`, `Avx2`, and scalar paths across 32-bit and 64-bit (`Unpack64`, `UnpackGeneric64`) values.
 
-```csharp
-using Glacier.Formats.Hashing;
+---
 
-uint crc = Crc32c.Compute(buffer);
+## 4. Checksums & Bloom Hashing (`Glacier.Formats.Hashing`)
 
-// Incremental hashing across chunks:
-uint state = 0xFFFFFFFF;
-state = Crc32c.Update(state, chunk1);
-state = Crc32c.Update(state, chunk2);
-uint finalCrc = state ^ 0xFFFFFFFF;
-```
+- **`Crc32c`**: `Compute(ReadOnlySpan<byte>)` and `Update(uint, ReadOnlySpan<byte>)` using hardware `CRC32` intrinsics on x86/ARM64.
+- **`XxHash64`**: `Compute(ReadOnlySpan<byte>, ulong seed = 0)`, `ComputeInt32`, `ComputeInt64`, `ComputeFloat`, and `ComputeDouble` implementing canonical XXH64 for Parquet Split Block Bloom Filters.

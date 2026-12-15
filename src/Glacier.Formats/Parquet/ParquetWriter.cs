@@ -5,34 +5,32 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using Glacier.Formats.Arrow;
+using Glacier.Formats.Parquet.Encodings;
 
 /// <summary>
-/// High-performance Parquet v1 writer supporting <see cref="CompressionCodec.Uncompressed"/> and
-/// <see cref="CompressionCodec.Snappy"/> with <c>PLAIN</c> value encoding and RLE definition levels for nullable columns.
+/// High-performance Apache Parquet v1/v2 writer supporting <see cref="CompressionCodec.Uncompressed"/>,
+/// <see cref="CompressionCodec.Snappy"/>, <see cref="CompressionCodec.Gzip"/>, <see cref="CompressionCodec.Brotli"/>,
+/// <see cref="CompressionCodec.Lz4"/>, <see cref="CompressionCodec.Lz4Raw"/>, and <see cref="CompressionCodec.Zstd"/>;
+/// <c>PLAIN</c>, <c>RLE_DICTIONARY</c>, <c>DELTA_BINARY_PACKED</c>, <c>DELTA_LENGTH_BYTE_ARRAY</c>,
+/// <c>DELTA_BYTE_ARRAY</c>, and <c>BYTE_STREAM_SPLIT</c> encodings; <see cref="PageType.DataPageV2"/>;
+/// nested <c>Struct</c>/<c>List</c>/<c>Map</c> Dremel shredding; <see cref="ParquetStatistics"/>,
+/// <see cref="ColumnIndex"/>/<see cref="OffsetIndex"/>; and Split Block Bloom Filters.
 /// </summary>
-public static class ParquetWriter
+public static partial class ParquetWriter
 {
     private static ReadOnlySpan<byte> Magic => "PAR1"u8;
 
-    /// <summary>
-    /// Writes a single <see cref="ArrowRecordBatch"/> as a Parquet v1 file at <paramref name="filePath"/>.
-    /// </summary>
-    /// <param name="filePath">The destination file path.</param>
-    /// <param name="batch">The record batch to write.</param>
-    /// <param name="codec">The page compression codec (<see cref="CompressionCodec.Uncompressed"/> or <see cref="CompressionCodec.Snappy"/>).</param>
+    /// <summary>Writes a single <see cref="ArrowRecordBatch"/> as a Parquet file at <paramref name="filePath"/>.</summary>
     public static void WriteFile(string filePath, ArrowRecordBatch batch, CompressionCodec codec = CompressionCodec.Snappy)
     {
         ArgumentNullException.ThrowIfNull(batch);
         WriteFile(filePath, [batch], codec);
     }
 
-    /// <summary>
-    /// Writes multiple <see cref="ArrowRecordBatch"/> instances as Parquet row groups to <paramref name="filePath"/>.
-    /// </summary>
-    /// <param name="filePath">The destination file path.</param>
-    /// <param name="batches">The ordered record batches (one row group per batch).</param>
-    /// <param name="codec">The page compression codec (<see cref="CompressionCodec.Uncompressed"/> or <see cref="CompressionCodec.Snappy"/>).</param>
+    /// <summary>Writes multiple <see cref="ArrowRecordBatch"/> instances as Parquet row groups to <paramref name="filePath"/>.</summary>
     public static void WriteFile(string filePath, IReadOnlyList<ArrowRecordBatch> batches, CompressionCodec codec = CompressionCodec.Snappy)
     {
         ArgumentNullException.ThrowIfNull(batches);
@@ -40,12 +38,24 @@ public static class ParquetWriter
         WriteStream(fs, batches, codec);
     }
 
-    /// <summary>
-    /// Serializes a single <see cref="ArrowRecordBatch"/> into a Parquet v1 byte array.
-    /// </summary>
-    /// <param name="batch">The record batch to serialize.</param>
-    /// <param name="codec">The page compression codec (<see cref="CompressionCodec.Uncompressed"/> or <see cref="CompressionCodec.Snappy"/>).</param>
-    /// <returns>The complete Parquet file bytes.</returns>
+    /// <summary>Writes a single <see cref="ArrowRecordBatch"/> as a Parquet file using <paramref name="options"/>.</summary>
+    public static void WriteFile(string filePath, ArrowRecordBatch batch, ParquetWriteOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        ArgumentNullException.ThrowIfNull(options);
+        WriteFile(filePath, [batch], options);
+    }
+
+    /// <summary>Writes multiple <see cref="ArrowRecordBatch"/> instances as a Parquet file using <paramref name="options"/>.</summary>
+    public static void WriteFile(string filePath, IReadOnlyList<ArrowRecordBatch> batches, ParquetWriteOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(batches);
+        ArgumentNullException.ThrowIfNull(options);
+        using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
+        WriteStream(fs, batches, options);
+    }
+
+    /// <summary>Serializes a single <see cref="ArrowRecordBatch"/> into a Parquet byte array.</summary>
     public static byte[] WriteToBytes(ArrowRecordBatch batch, CompressionCodec codec = CompressionCodec.Snappy)
     {
         ArgumentNullException.ThrowIfNull(batch);
@@ -54,76 +64,152 @@ public static class ParquetWriter
         return ms.ToArray();
     }
 
-    /// <summary>
-    /// Writes a single <see cref="ArrowRecordBatch"/> as a Parquet v1 stream.
-    /// </summary>
-    /// <param name="stream">The writable seekable destination stream.</param>
-    /// <param name="batch">The record batch to write.</param>
-    /// <param name="codec">The page compression codec (<see cref="CompressionCodec.Uncompressed"/> or <see cref="CompressionCodec.Snappy"/>).</param>
+    /// <summary>Serializes a single <see cref="ArrowRecordBatch"/> into a Parquet byte array using <paramref name="options"/>.</summary>
+    public static byte[] WriteToBytes(ArrowRecordBatch batch, ParquetWriteOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        ArgumentNullException.ThrowIfNull(options);
+        using var ms = new MemoryStream();
+        WriteStream(ms, [batch], options);
+        return ms.ToArray();
+    }
+
+    /// <summary>Serializes multiple <see cref="ArrowRecordBatch"/> instances into a Parquet byte array using <paramref name="options"/>.</summary>
+    public static byte[] WriteToBytes(IReadOnlyList<ArrowRecordBatch> batches, ParquetWriteOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(batches);
+        ArgumentNullException.ThrowIfNull(options);
+        using var ms = new MemoryStream();
+        WriteStream(ms, batches, options);
+        return ms.ToArray();
+    }
+
+    /// <summary>Writes a single <see cref="ArrowRecordBatch"/> as a Parquet stream.</summary>
     public static void WriteStream(Stream stream, ArrowRecordBatch batch, CompressionCodec codec = CompressionCodec.Snappy)
     {
         ArgumentNullException.ThrowIfNull(batch);
         WriteStream(stream, [batch], codec);
     }
 
-    /// <summary>
-    /// Writes multiple <see cref="ArrowRecordBatch"/> instances as Parquet row groups to <paramref name="stream"/>.
-    /// </summary>
-    /// <param name="stream">The writable seekable destination stream.</param>
-    /// <param name="batches">The ordered record batches (one row group per batch).</param>
-    /// <param name="codec">The page compression codec (<see cref="CompressionCodec.Uncompressed"/> or <see cref="CompressionCodec.Snappy"/>).</param>
+    /// <summary>Writes a single <see cref="ArrowRecordBatch"/> as a Parquet stream using <paramref name="options"/>.</summary>
+    public static void WriteStream(Stream stream, ArrowRecordBatch batch, ParquetWriteOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        ArgumentNullException.ThrowIfNull(options);
+        WriteStream(stream, [batch], options);
+    }
+
+    /// <summary>Writes multiple <see cref="ArrowRecordBatch"/> instances as Parquet row groups to <paramref name="stream"/>.</summary>
     public static void WriteStream(Stream stream, IReadOnlyList<ArrowRecordBatch> batches, CompressionCodec codec = CompressionCodec.Snappy)
+    {
+        var legacyOptions = new ParquetWriteOptions
+        {
+            Codec = codec,
+            PageVersion = ParquetPageVersion.V1,
+            Encoding = ParquetColumnEncodingStrategy.Plain,
+            WriteStatistics = false,
+            WritePageIndex = false,
+            WriteBloomFilters = false,
+            CreatedBy = "Glacier.Formats 1.0"
+        };
+        WriteStream(stream, batches, legacyOptions);
+    }
+
+    /// <summary>Writes multiple <see cref="ArrowRecordBatch"/> instances as Parquet row groups to <paramref name="stream"/> using <paramref name="options"/>.</summary>
+    public static void WriteStream(Stream stream, IReadOnlyList<ArrowRecordBatch> batches, ParquetWriteOptions options)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(batches);
+        ArgumentNullException.ThrowIfNull(options);
 
-        if (codec != CompressionCodec.Uncompressed && codec != CompressionCodec.Snappy)
-        {
-            throw new NotSupportedException($"Unsupported Parquet compression codec '{codec}'. Supported codecs: Uncompressed, Snappy.");
-        }
+        ValidateCodec(options.Codec);
 
-        // 1. Write PAR1 magic header
         stream.Write(Magic);
-
         using var bufferWriter = new PooledBufferWriter(4096);
 
         if (batches.Count == 0)
         {
             var emptyMeta = new FileMetaData
             {
-                Version = 1,
+                Version = options.PageVersion == ParquetPageVersion.V2 ? 2 : 1,
                 Schema = [new SchemaElement { Name = "schema", NumChildren = 0 }],
                 NumRows = 0,
                 RowGroups = [],
-                CreatedBy = "Glacier.Formats 1.0"
+                CreatedBy = options.CreatedBy
             };
             WriteFooter(stream, emptyMeta, bufferWriter);
             return;
         }
 
-        ArrowRecordBatch firstBatch = batches[0] ?? throw new ArgumentException("Batch at index 0 is null.", nameof(batches));
-        var schemaElements = new List<SchemaElement>(firstBatch.Columns.Count + 1)
-        {
-            new SchemaElement { Name = "schema", NumChildren = firstBatch.Columns.Count }
-        };
+        // Split batches if RowGroupSize > 0
+        IReadOnlyList<ArrowRecordBatch> effectiveBatches = SplitBatchesIfRequested(batches, options.RowGroupSize);
+        ArrowRecordBatch firstBatch = effectiveBatches[0] ?? throw new ArgumentException("Batch at index 0 is null.", nameof(batches));
 
-        var expectedTypes = new ParquetType[firstBatch.Columns.Count];
-        var expectedNullable = new bool[firstBatch.Columns.Count];
-        for (int i = 0; i < firstBatch.Columns.Count; i++)
+        var schemaTree = ParquetSchemaTree.FromArrowSchema(firstBatch.Schema);
+
+        // If flat & v1 legacy plain-only fast path (no stats/index/bloom), keep the ultra-fast v1 zero-copy path
+        if (schemaTree.IsFlat &&
+            options.PageVersion == ParquetPageVersion.V1 &&
+            options.Encoding == ParquetColumnEncodingStrategy.Plain &&
+            options.ColumnEncodings == null &&
+            options.MaxPageRows <= 0 &&
+            !options.WriteStatistics &&
+            !options.WritePageIndex &&
+            !options.WriteBloomFilters)
         {
-            var col = firstBatch.Columns[i];
-            ParquetType pType = MapArrowTypeToParquet(col.Field.DataType.Id);
-            expectedTypes[i] = pType;
-            expectedNullable[i] = col.Field.IsNullable;
-            schemaElements.Add(new SchemaElement
-            {
-                Name = col.Field.Name,
-                Type = pType,
-                RepetitionType = col.Field.IsNullable ? FieldRepetitionType.Optional : FieldRepetitionType.Required,
-                ConvertedType = col.Field.DataType.Id == ArrowTypeId.Utf8 ? 0 : null
-            });
+            WriteFlatLegacyV1Stream(stream, effectiveBatches, firstBatch, schemaTree, options, bufferWriter);
+            return;
         }
 
+        WriteAdvancedStream(stream, effectiveBatches, firstBatch, schemaTree, options, bufferWriter);
+    }
+
+    private static void ValidateCodec(CompressionCodec codec)
+    {
+        switch (codec)
+        {
+            case CompressionCodec.Uncompressed:
+            case CompressionCodec.Snappy:
+            case CompressionCodec.Gzip:
+            case CompressionCodec.Brotli:
+            case CompressionCodec.Lz4:
+            case CompressionCodec.Zstd:
+            case CompressionCodec.Lz4Raw:
+                return;
+            default:
+                throw new NotSupportedException($"Unsupported Parquet compression codec '{codec}'.");
+        }
+    }
+
+    private static IReadOnlyList<ArrowRecordBatch> SplitBatchesIfRequested(IReadOnlyList<ArrowRecordBatch> batches, int rowGroupSize)
+    {
+        if (rowGroupSize <= 0) return batches;
+        var result = new List<ArrowRecordBatch>(batches.Count);
+        for (int b = 0; b < batches.Count; b++)
+        {
+            var batch = batches[b] ?? throw new ArgumentException($"Batch at index {b} is null.", nameof(batches));
+            if (batch.RowCount <= rowGroupSize)
+            {
+                result.Add(batch);
+                continue;
+            }
+            for (int offset = 0; offset < batch.RowCount; offset += rowGroupSize)
+            {
+                int len = Math.Min(rowGroupSize, batch.RowCount - offset);
+                result.Add(batch.Slice(offset, len));
+            }
+        }
+        return result;
+    }
+
+    private static void WriteFlatLegacyV1Stream(
+        Stream stream,
+        IReadOnlyList<ArrowRecordBatch> batches,
+        ArrowRecordBatch firstBatch,
+        ParquetSchemaTree schemaTree,
+        ParquetWriteOptions options,
+        PooledBufferWriter bufferWriter)
+    {
         using var headerWriter = new PooledBufferWriter(256);
         var rowGroups = new List<RowGroup>(batches.Count);
         long totalRows = 0;
@@ -131,15 +217,7 @@ public static class ParquetWriter
         for (int rgIdx = 0; rgIdx < batches.Count; rgIdx++)
         {
             var batch = batches[rgIdx] ?? throw new ArgumentException($"Batch at index {rgIdx} is null.", nameof(batches));
-            if (batch.RowCount < 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(batches), $"Batch {rgIdx} has negative RowCount {batch.RowCount}.");
-            }
-
-            if (batch.Columns.Count != firstBatch.Columns.Count)
-            {
-                throw new ArgumentException($"Batch {rgIdx} column count ({batch.Columns.Count}) does not match schema ({firstBatch.Columns.Count}).", nameof(batches));
-            }
+            ValidateBatchCompatibility(batch, firstBatch, rgIdx);
 
             var columnChunks = new List<ColumnChunk>(batch.Columns.Count);
             long totalRowGroupBytes = 0;
@@ -147,73 +225,31 @@ public static class ParquetWriter
             for (int i = 0; i < batch.Columns.Count; i++)
             {
                 var col = batch.Columns[i];
-                if (col.Length != batch.RowCount)
-                {
-                    throw new ArgumentException($"Batch {rgIdx} column '{col.Field.Name}' length ({col.Length}) does not match batch RowCount ({batch.RowCount}).", nameof(batches));
-                }
-
-                ParquetType pType = MapArrowTypeToParquet(col.Field.DataType.Id);
-                if (pType != expectedTypes[i] || col.Field.IsNullable != expectedNullable[i])
-                {
-                    throw new ArgumentException(
-                        $"Batch {rgIdx} column '{col.Field.Name}' schema ({pType}, nullable={col.Field.IsNullable}) does not match initial schema ({expectedTypes[i]}, nullable={expectedNullable[i]}).",
-                        nameof(batches));
-                }
-
-                if (!col.Field.IsNullable && col.NullCount > 0)
-                {
-                    throw new ArgumentException(
-                        $"Non-nullable column '{col.Field.Name}' contains {col.NullCount} null values.",
-                        nameof(batches));
-                }
-
-                if (col.NullCount < 0 || col.NullCount > col.Length)
-                {
-                    throw new ArgumentException(
-                        $"Column '{col.Field.Name}' has invalid NullCount={col.NullCount} for Length={col.Length}.",
-                        nameof(batches));
-                }
-
-                if (col.NullCount > 0 && (col.NullBitmap.IsEmpty || col.NullBitmap.Length < ((col.Length + 7) >> 3)))
-                {
-                    throw new ArgumentException(
-                        $"Column '{col.Field.Name}' has NullCount={col.NullCount} but missing or truncated NullBitmap.",
-                        nameof(batches));
-                }
-
+                var leaf = schemaTree.Leaves[i];
                 long chunkOffset = stream.Position;
 
                 int uncompressedSize;
-                int compressedSize;
                 ReadOnlySpan<byte> directUncompressedSpan = ReadOnlySpan<byte>.Empty;
                 bool useDirectZeroCopy = false;
 
-                if (!col.Field.IsNullable && codec == CompressionCodec.Uncompressed && TryGetDirectPlainSpan(col, out directUncompressedSpan))
+                if (!col.Field.IsNullable && options.Codec == CompressionCodec.Uncompressed && TryGetDirectPlainSpan(col, out directUncompressedSpan))
                 {
                     useDirectZeroCopy = true;
                     uncompressedSize = directUncompressedSpan.Length;
-                    compressedSize = directUncompressedSpan.Length;
                 }
                 else
                 {
                     bufferWriter.Reset();
-                    EncodeColumnPage(col, bufferWriter);
+                    EncodeFlatV1ColumnPage(col, bufferWriter);
                     uncompressedSize = bufferWriter.WrittenCount;
                 }
 
                 byte[]? compBuf = null;
                 try
                 {
-                    if (codec == CompressionCodec.Snappy)
-                    {
-                        int maxComp = SnappyCodec.GetMaxCompressedLength(uncompressedSize);
-                        compBuf = ArrayPool<byte>.Shared.Rent(maxComp);
-                        compressedSize = SnappyCodec.Compress(bufferWriter.WrittenSpan, compBuf);
-                    }
-                    else
-                    {
-                        compressedSize = uncompressedSize;
-                    }
+                    int compressedSize = useDirectZeroCopy
+                        ? uncompressedSize
+                        : ParquetCompression.Compress(options.Codec, bufferWriter.WrittenSpan, out compBuf, options.ZstdCompressionLevel);
 
                     var pageHeader = new PageHeader
                     {
@@ -233,18 +269,9 @@ public static class ParquetWriter
                     ParquetThriftCodec.WritePageHeader(headerWriter, pageHeader);
                     stream.Write(headerWriter.WrittenSpan);
 
-                    if (compBuf != null)
-                    {
-                        stream.Write(compBuf.AsSpan(0, compressedSize));
-                    }
-                    else if (useDirectZeroCopy)
-                    {
-                        stream.Write(directUncompressedSpan);
-                    }
-                    else
-                    {
-                        stream.Write(bufferWriter.WrittenSpan);
-                    }
+                    if (compBuf != null) stream.Write(compBuf.AsSpan(0, compressedSize));
+                    else if (useDirectZeroCopy) stream.Write(directUncompressedSpan);
+                    else stream.Write(bufferWriter.WrittenSpan);
 
                     long chunkTotalBytes = headerWriter.WrittenCount + (long)compressedSize;
                     totalRowGroupBytes += chunkTotalBytes;
@@ -253,30 +280,25 @@ public static class ParquetWriter
                         ? [ParquetEncoding.Rle, ParquetEncoding.Plain]
                         : [ParquetEncoding.Plain];
 
-                    var colMeta = new ColumnMetaData
-                    {
-                        Type = pType,
-                        Encodings = encodings,
-                        PathInSchema = [col.Field.Name],
-                        Codec = codec,
-                        NumValues = col.Length,
-                        TotalUncompressedSize = headerWriter.WrittenCount + (long)uncompressedSize,
-                        TotalCompressedSize = chunkTotalBytes,
-                        DataPageOffset = chunkOffset
-                    };
-
                     columnChunks.Add(new ColumnChunk
                     {
                         FileOffset = chunkOffset,
-                        MetaData = colMeta
+                        MetaData = new ColumnMetaData
+                        {
+                            Type = leaf.PhysicalType,
+                            Encodings = encodings,
+                            PathInSchema = leaf.PathInSchema,
+                            Codec = options.Codec,
+                            NumValues = col.Length,
+                            TotalUncompressedSize = headerWriter.WrittenCount + (long)uncompressedSize,
+                            TotalCompressedSize = chunkTotalBytes,
+                            DataPageOffset = chunkOffset
+                        }
                     });
                 }
                 finally
                 {
-                    if (compBuf != null)
-                    {
-                        ArrayPool<byte>.Shared.Return(compBuf);
-                    }
+                    if (compBuf != null) ArrayPool<byte>.Shared.Return(compBuf);
                 }
             }
 
@@ -289,16 +311,71 @@ public static class ParquetWriter
             totalRows += batch.RowCount;
         }
 
+        var legacySchemaElements = new List<SchemaElement>(firstBatch.Columns.Count + 1)
+        {
+            new() { Name = "schema", NumChildren = firstBatch.Columns.Count }
+        };
+        for (int i = 0; i < firstBatch.Columns.Count; i++)
+        {
+            var col = firstBatch.Columns[i];
+            legacySchemaElements.Add(new SchemaElement
+            {
+                Name = col.Field.Name,
+                Type = schemaTree.Leaves[i].PhysicalType,
+                RepetitionType = col.Field.IsNullable ? FieldRepetitionType.Optional : FieldRepetitionType.Required,
+                ConvertedType = col.Field.DataType.Id == ArrowTypeId.Utf8 ? 0 : null
+            });
+        }
+
         var fileMetadata = new FileMetaData
         {
             Version = 1,
-            Schema = schemaElements,
+            Schema = legacySchemaElements,
             NumRows = totalRows,
             RowGroups = rowGroups,
-            CreatedBy = "Glacier.Formats 1.0"
+            CreatedBy = options.CreatedBy
         };
 
         WriteFooter(stream, fileMetadata, bufferWriter);
+    }
+
+    private static void ValidateBatchCompatibility(ArrowRecordBatch batch, ArrowRecordBatch firstBatch, int rgIdx)
+    {
+        if (batch.RowCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(batch), $"Batch {rgIdx} has negative RowCount {batch.RowCount}.");
+        }
+
+        if (batch.Columns.Count != firstBatch.Columns.Count)
+        {
+            throw new ArgumentException($"Batch {rgIdx} column count ({batch.Columns.Count}) does not match schema ({firstBatch.Columns.Count}).");
+        }
+
+        for (int i = 0; i < batch.Columns.Count; i++)
+        {
+            var col = batch.Columns[i];
+            var exp = firstBatch.Columns[i];
+            if (col.Length != batch.RowCount)
+            {
+                throw new ArgumentException($"Batch {rgIdx} column '{col.Field.Name}' length ({col.Length}) does not match batch RowCount ({batch.RowCount}).");
+            }
+            if (col.Field.DataType.Id != exp.Field.DataType.Id || col.Field.IsNullable != exp.Field.IsNullable)
+            {
+                throw new ArgumentException($"Batch {rgIdx} column '{col.Field.Name}' schema mismatch.");
+            }
+            if (!col.Field.IsNullable && col.NullCount > 0)
+            {
+                throw new ArgumentException($"Non-nullable column '{col.Field.Name}' contains {col.NullCount} null values.");
+            }
+            if (col.NullCount < 0 || col.NullCount > col.Length)
+            {
+                throw new ArgumentException($"Column '{col.Field.Name}' has invalid NullCount={col.NullCount} for Length={col.Length}.");
+            }
+            if (col.NullCount > 0 && (col.NullBitmap.IsEmpty || col.NullBitmap.Length < ((col.Length + 7) >> 3)))
+            {
+                throw new ArgumentException($"Column '{col.Field.Name}' has NullCount={col.NullCount} but missing or truncated NullBitmap.");
+            }
+        }
     }
 
     private static void WriteFooter(Stream stream, FileMetaData fileMetadata, PooledBufferWriter bufferWriter)
@@ -355,7 +432,7 @@ public static class ParquetWriter
         }
     }
 
-    private static void EncodeColumnPage(ArrowColumn col, PooledBufferWriter writer)
+    private static void EncodeFlatV1ColumnPage(ArrowColumn col, PooledBufferWriter writer)
     {
         int rowCount = col.Length;
         int nonNullCount = rowCount;
@@ -400,204 +477,13 @@ public static class ParquetWriter
                 writer.Advance(4 + rleLen);
             }
 
-            if (nonNullCount == 0)
-            {
-                return;
-            }
+            if (nonNullCount == 0) return;
 
-            bool allValid = nonNullCount == rowCount;
-
-            switch (col.Field.DataType.Id)
-            {
-                case ArrowTypeId.Utf8:
-                case ArrowTypeId.Binary:
-                {
-                    for (int i = 0; i < rowCount; i++)
-                    {
-                        if (!allValid && defLevels[i] == 0) continue;
-                        var bytes = col.GetBytes(i);
-                        Span<byte> dst = writer.GetSpan(4 + bytes.Length);
-                        BinaryPrimitives.WriteInt32LittleEndian(dst[..4], bytes.Length);
-                        bytes.CopyTo(dst[4..]);
-                        writer.Advance(4 + bytes.Length);
-                    }
-                    break;
-                }
-
-                case ArrowTypeId.Boolean:
-                {
-                    int srcByteLen = (rowCount + 7) >> 3;
-                    if (col.DataBuffer.Length < srcByteLen)
-                    {
-                        throw new ArgumentException($"Boolean column '{col.Field.Name}' DataBuffer is shorter than {srcByteLen} bytes.");
-                    }
-
-                    ReadOnlySpan<byte> src = col.DataBuffer.Span;
-                    if (allValid)
-                    {
-                        Span<byte> dst = writer.GetSpan(srcByteLen);
-                        src[..srcByteLen].CopyTo(dst);
-                        writer.Advance(srcByteLen);
-                    }
-                    else
-                    {
-                        int outBytes = (nonNullCount + 7) >> 3;
-                        Span<byte> dst = writer.GetSpan(outBytes);
-                        dst[..outBytes].Clear();
-                        int outBit = 0;
-                        for (int i = 0; i < rowCount; i++)
-                        {
-                            if (defLevels[i] == 0) continue;
-                            if ((src[i >> 3] & (1 << (i & 7))) != 0)
-                            {
-                                dst[outBit >> 3] |= (byte)(1 << (outBit & 7));
-                            }
-                            outBit++;
-                        }
-                        writer.Advance(outBytes);
-                    }
-                    break;
-                }
-
-                case ArrowTypeId.Int8:
-                {
-                    if (col.DataBuffer.Length < rowCount)
-                    {
-                        throw new ArgumentException($"Column '{col.Field.Name}' DataBuffer is shorter than {rowCount} bytes.");
-                    }
-                    ReadOnlySpan<byte> src = col.DataBuffer.Span;
-                    Span<byte> dst = writer.GetSpan(checked(nonNullCount * sizeof(int)));
-                    int outIdx = 0;
-                    for (int i = 0; i < rowCount; i++)
-                    {
-                        if (!allValid && defLevels[i] == 0) continue;
-                        BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(outIdx * 4, 4), unchecked((sbyte)src[i]));
-                        outIdx++;
-                    }
-                    writer.Advance(outIdx * 4);
-                    break;
-                }
-
-                case ArrowTypeId.UInt8:
-                {
-                    if (col.DataBuffer.Length < rowCount)
-                    {
-                        throw new ArgumentException($"Column '{col.Field.Name}' DataBuffer is shorter than {rowCount} bytes.");
-                    }
-                    ReadOnlySpan<byte> src = col.DataBuffer.Span;
-                    Span<byte> dst = writer.GetSpan(checked(nonNullCount * sizeof(int)));
-                    int outIdx = 0;
-                    for (int i = 0; i < rowCount; i++)
-                    {
-                        if (!allValid && defLevels[i] == 0) continue;
-                        BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(outIdx * 4, 4), src[i]);
-                        outIdx++;
-                    }
-                    writer.Advance(outIdx * 4);
-                    break;
-                }
-
-                case ArrowTypeId.Int16:
-                {
-                    int needed = checked(rowCount * 2);
-                    if (col.DataBuffer.Length < needed)
-                    {
-                        throw new ArgumentException($"Column '{col.Field.Name}' DataBuffer is shorter than {needed} bytes.");
-                    }
-                    ReadOnlySpan<byte> src = col.DataBuffer.Span;
-                    Span<byte> dst = writer.GetSpan(checked(nonNullCount * sizeof(int)));
-                    int outIdx = 0;
-                    for (int i = 0; i < rowCount; i++)
-                    {
-                        if (!allValid && defLevels[i] == 0) continue;
-                        short v = BinaryPrimitives.ReadInt16LittleEndian(src.Slice(i * 2, 2));
-                        BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(outIdx * 4, 4), v);
-                        outIdx++;
-                    }
-                    writer.Advance(outIdx * 4);
-                    break;
-                }
-
-                case ArrowTypeId.UInt16:
-                {
-                    int needed = checked(rowCount * 2);
-                    if (col.DataBuffer.Length < needed)
-                    {
-                        throw new ArgumentException($"Column '{col.Field.Name}' DataBuffer is shorter than {needed} bytes.");
-                    }
-                    ReadOnlySpan<byte> src = col.DataBuffer.Span;
-                    Span<byte> dst = writer.GetSpan(checked(nonNullCount * sizeof(int)));
-                    int outIdx = 0;
-                    for (int i = 0; i < rowCount; i++)
-                    {
-                        if (!allValid && defLevels[i] == 0) continue;
-                        ushort v = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(i * 2, 2));
-                        BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(outIdx * 4, 4), v);
-                        outIdx++;
-                    }
-                    writer.Advance(outIdx * 4);
-                    break;
-                }
-
-                default:
-                {
-                    int elemWidth = col.Field.DataType.ByteWidth;
-                    if (elemWidth <= 0)
-                    {
-                        ReadOnlySpan<byte> raw = col.DataBuffer.Span;
-                        Span<byte> dst = writer.GetSpan(raw.Length);
-                        raw.CopyTo(dst);
-                        writer.Advance(raw.Length);
-                        break;
-                    }
-
-                    int needed = checked(rowCount * elemWidth);
-                    if (col.DataBuffer.Length < needed)
-                    {
-                        throw new ArgumentException($"Column '{col.Field.Name}' DataBuffer ({col.DataBuffer.Length}) is shorter than {needed} bytes.");
-                    }
-
-                    ReadOnlySpan<byte> src = col.DataBuffer.Span;
-                    if (allValid)
-                    {
-                        Span<byte> dst = writer.GetSpan(needed);
-                        src[..needed].CopyTo(dst);
-                        writer.Advance(needed);
-                    }
-                    else
-                    {
-                        int outBytes = checked(nonNullCount * elemWidth);
-                        Span<byte> dst = writer.GetSpan(outBytes);
-                        int outOffset = 0;
-                        for (int i = 0; i < rowCount; i++)
-                        {
-                            if (defLevels[i] == 0) continue;
-                            src.Slice(i * elemWidth, elemWidth).CopyTo(dst.Slice(outOffset, elemWidth));
-                            outOffset += elemWidth;
-                        }
-                        writer.Advance(outOffset);
-                    }
-                    break;
-                }
-            }
+            EncodePlainValues(col, defLevels, maxDefLevel: 1u, nonNullCount, writer);
         }
         finally
         {
-            if (rentedDefLevels != null)
-            {
-                ArrayPool<uint>.Shared.Return(rentedDefLevels);
-            }
+            if (rentedDefLevels != null) ArrayPool<uint>.Shared.Return(rentedDefLevels);
         }
     }
-
-    private static ParquetType MapArrowTypeToParquet(ArrowTypeId typeId) => typeId switch
-    {
-        ArrowTypeId.Boolean => ParquetType.Boolean,
-        ArrowTypeId.Int8 or ArrowTypeId.UInt8 or ArrowTypeId.Int16 or ArrowTypeId.UInt16 or ArrowTypeId.Int32 or ArrowTypeId.UInt32 or ArrowTypeId.Date32 => ParquetType.Int32,
-        ArrowTypeId.Int64 or ArrowTypeId.UInt64 or ArrowTypeId.Date64 or ArrowTypeId.Timestamp or ArrowTypeId.Duration or ArrowTypeId.Time64 => ParquetType.Int64,
-        ArrowTypeId.Float => ParquetType.Float,
-        ArrowTypeId.Double => ParquetType.Double,
-        ArrowTypeId.Utf8 or ArrowTypeId.Binary => ParquetType.ByteArray,
-        _ => ParquetType.ByteArray
-    };
 }
