@@ -1,50 +1,52 @@
-# Glacier.Formats Architecture
+# Architecture Overview (`v2.0.0`)
 
-`Glacier.Formats` provides zero-dependency binary codecs structured around contiguous spans, pooled scratch buffers, and hardware intrinsics.
+`Glacier.Formats` is a pure-managed, Native AOT-compatible (`IsAotCompatible=true`, `<EnableTrimAnalyzer>true</EnableTrimAnalyzer>`, `<EnableAotAnalyzer>true</EnableAotAnalyzer>`, zero `System.Reflection`) .NET 10 library organized around three zero-copy columnar subsystems and hardware-accelerated primitives.
 
----
-
-## Codec Architecture Overview
+## System Topology
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {
-  'background': '#0f1014',
-  'primaryColor': '#181a20',
-  'primaryTextColor': '#e5e7eb',
-  'primaryBorderColor': '#06b6d4',
-  'lineColor': '#8b93a3',
-  'secondaryColor': '#131419',
-  'tertiaryColor': '#1e2028',
-  'fontFamily': 'Inter, Segoe UI, sans-serif'
-}}}%%
-flowchart LR
-    Batch["ArrowRecordBatch (Column Buffers)"] --> IPC["ArrowStreamWriter / Reader (Compact IPC v1)"]
-    Batch --> PQW["ParquetWriter -> SnappyCodec + RLE + ThriftCompactWriter"]
-    PQR["ParquetReader -> ThriftCompactReader + VectorizedBitUnpacker"] --> Batch
-    Packed["Packed Bitstream"] --> FL["FastLanesBitUnpacker (AVX-512 / AVX2 / Scalar)"]
-    Bytes["Byte Span"] --> CRC["Crc32c (SSE4.2 / ARM64 / Lookup)"]
-```
+flowchart TB
+    subgraph PublicAPIs["Public Columnar APIs"]
+        PR["ParquetReader / ParquetWriter\n(V1 + V2, Nested Dremel, Pruning)"]
+        CS["ArrowStreamReader / ArrowStreamWriter\n(Compact IPC v1 + v2 LZ4/Zstd)"]
+        AA["ApacheArrowIpcReader / ApacheArrowIpcWriter\n(FlatBuffers Stream + ARROW1 File)"]
+        FL["FastLanesBitUnpacker / VectorizedBitUnpacker\n(AVX2 + AVX512F, 1..64-bit)"]
+        HS["Crc32c & XxHash64\n(Hardware CRC32 + Bloom Hash)"]
+    end
 
----
+    subgraph CoreEngine["Internal Codecs & Metadata"]
+        TC["ThriftCompactReader / Writer\n& ParquetThriftCodec"]
+        Enc["ParquetDictionaryCodec / DeltaBinaryPackedCodec\nDeltaByteArrayCodec / ByteStreamSplitCodec"]
+        Idx["ColumnIndex / OffsetIndex / ParquetBloomFilter\n& ParquetPredicate"]
+        Cmp["ParquetCompression\n(Uncompressed, Snappy, Gzip, Brotli, Lz4, Lz4Raw, Zstd)"]
+        FB["ArrowFlatBuffers\n(Zero-Reflection FlatBuffers Wire Codec)"]
+    end
+
+    PR --> TC
+    PR --> Enc
+    PR --> Idx
+    PR --> Cmp
+    PR --> FL
+    Idx --> HS
+    CS --> Cmp
+    AA --> FB
+    AA --> Cmp
+    Enc --> FL
+```
 
 ## Subsystems
 
-### 1. Glacier Compact Columnar IPC v1
+### 1. Apache Parquet v1 & v2 Subsystem (`Glacier.Formats.Parquet`)
+- **Zero-Reflection Thrift Compact Protocol:** `ThriftCompactReader` and `ThriftCompactWriter` serialize and deserialize `FileMetaData`, `RowGroup`, `ColumnChunk`, `PageHeader`, `DataPageHeaderV2`, `ParquetStatistics`, `ParquetLogicalType`, `ColumnIndex`, `OffsetIndex`, and `BloomFilterHeader` directly into `IBufferWriter<byte>` / `ReadOnlySpan<byte>` without runtime reflection.
+- **Encodings & Pages:** Supports both `DataPageV1` (`PageType.DataPage`) and `DataPageV2` (`PageType.DataPageV2` with uncompressed definition/repetition levels and selective value compression). Implements `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`, and `RLE` booleans.
+- **Compression:** Supports `Uncompressed`, `Snappy` (pure C# `SnappyCodec`), `Gzip`, `Brotli`, `Lz4` (Hadoop framed + raw fallback), `Lz4Raw` (`K4os.Compression.LZ4`), and `Zstd` (`ZstdSharp.Port`).
+- **Nested Dremel & Pruning:** `ParquetSchemaTree` and `DremelCodec` map nested `Struct`, `List`, and `Map` Arrow fields to Parquet repetition/definition levels. `ParquetReadOptions` enables column projection, row-group statistics pruning, `ColumnIndex` / `OffsetIndex` page skipping, and 256-bit Split Block `ParquetBloomFilter` equality pruning via `ParquetPredicate`.
 
-Every framed message on the wire consists of:
+### 2. Arrow Memory Model, Compact IPC & Standard Apache Arrow IPC (`Glacier.Formats.Arrow`)
+- **Zero-Copy RecordBatches:** `ArrowRecordBatch` and `ArrowColumn` hold Arrow validity bitmaps, offset buffers (including `List`, `Map`, `Utf8`, `Binary`, `LargeUtf8`, `LargeBinary`), child columns (`Struct`/`List`/`Map`), and data buffers over `ReadOnlyMemory<byte>`.
+- **Compact Columnar IPC (v1 & v2):** `ArrowStreamWriter` and `ArrowStreamReader` stream schemas and batches with `0x52524147` (`GARR`) framing. v2 adds optional per-buffer `LZ4_FRAME` and `ZSTD` compression (`ArrowIpcOptions`) while keeping v1 uncompressed streaming 100% compatible.
+- **Standard Apache Arrow IPC:** `ApacheArrowIpcWriter`, `ApacheArrowIpcReader`, and `ArrowFlatBuffers` implement standard Apache Arrow FlatBuffers IPC streams and `ARROW1` random-access files with `BodyCompression` (`LZ4_FRAME`, `ZSTD`), `DictionaryBatch` support, and nested types—with zero reflection or schema-codegen dependency.
 
-1. **8-byte prefix:** `4`-byte little-endian `ContinuationMarker` + `4`-byte `metaLen` (validated against `ArrowIpcParser.MaxMetadataLength`).
-2. **16-byte message header:** `1`-byte `ArrowMessageType` (`Schema` or `RecordBatch`) + `3`-byte reserved + `8`-byte `BodyLength` + `4`-byte `PayloadLength`.
-3. **Aligned payload:** Schema field descriptors or `8`-byte batch header + `36`-byte fixed `ArrowColumnDescriptor` entries per column, followed by raw padded `NullBitmap`, `OffsetsBuffer`, and `DataBuffer` slices.
-
-Hot-path serialization rents metadata buffers only above `1024` bytes (`stackalloc` below `1 KB`), avoiding GC allocations during `WriteRecordBatch`.
-
-### 2. Parquet v1 Engine
-
-- **Thrift Compact Protocol (`ThriftCompactWriter` / `ThriftCompactReader`):** Reads and writes Parquet `FileMetaData`, row groups, column chunks, and page headers directly over spans without code-generated Thrift runtime dependencies.
-- **Nullability & Compression:** `FieldRepetitionType.Optional` columns encode/decode RLE definition levels via `ParquetRleCodec`. Data pages support `CompressionCodec.Uncompressed` and `CompressionCodec.Snappy` (`SnappyCodec`).
-
-### 3. FastLanes SIMD & Hardware CRC-32C
-
-- `FastLanesBitUnpacker` selects `Vector512` (AVX-512F), `Vector256` (AVX2 for `bitWidth <= 16`), direct `MemoryMarshal.Cast` (`bitWidth == 32`), or bit-remainder scalar decoding at JIT/AOT compile time.
-- `Crc32c` processes `8` bytes per iteration on `Sse42.X64`, `4` bytes per iteration on 32-bit SSE4.2 or ARM64 `Crc32`, and finishes tail bytes through the precomputed Castagnoli lookup table.
+### 3. SIMD Bit-Unpacking & Checksums (`Glacier.Formats.Encoding`, `Glacier.Formats.Hashing`)
+- **FastLanes & Parquet RLE/BP:** `FastLanesBitUnpacker` provides `Unpack16` / `Unpack16_Vector256` (1–32 bits) and `Unpack8Lanes64` / `Unpack8_64_Vector256` (1–64 bits) using AVX2 shuffle/shift kernels, while `VectorizedBitUnpacker` adds `Avx512F` unpacking paths and 64-bit `Unpack64` / `UnpackGeneric64`.
+- **Hashing & Bloom Probes:** `Crc32c` uses x86 SSE4.2 `Crc32` / ARM `Crc32` intrinsics with a Sarwate lookup fallback; `XxHash64` implements canonical XXH64 (`Parquet` Bloom Filter spec) paired with `Avx.TestC` 256-bit block probes in `ParquetBloomFilter`.

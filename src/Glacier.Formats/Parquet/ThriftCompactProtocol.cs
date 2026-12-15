@@ -131,6 +131,12 @@ public sealed class ThriftCompactWriter
         _stream.WriteByte((byte)ThriftType.Stop);
     }
 
+    /// <summary>Writes a boolean list/set element byte using Thrift Compact Protocol encoding (1 = true, 2 = false).</summary>
+    public void WriteListBoolElement(bool value)
+    {
+        _stream.WriteByte(value ? (byte)1 : (byte)2);
+    }
+
     /// <summary>Writes a boolean field whose value is encoded directly in the field header.</summary>
     /// <param name="fieldId">The field identifier.</param>
     /// <param name="value">The boolean value.</param>
@@ -378,6 +384,12 @@ public sealed class ThriftCompactReader
 
         _lastFieldId = fieldId;
         return true;
+    }
+
+    /// <summary>Reads a boolean list/set element byte (1 = true, 0 or 2 = false).</summary>
+    public bool ReadListBoolElement()
+    {
+        return ReadByte() == 1;
     }
 
     /// <summary>Reads a single byte.</summary>
@@ -719,11 +731,34 @@ internal sealed class ThriftBufferWriter
         _lastFieldId = fieldId;
     }
 
+    public void WriteBool(short fieldId, bool value)
+    {
+        WriteFieldBegin(fieldId, value ? ThriftType.BooleanTrue : ThriftType.BooleanFalse);
+    }
+
+    public void WriteListBoolElement(bool value)
+    {
+        WriteRawByte(value ? (byte)1 : (byte)2);
+    }
+
+    public void WriteByte(byte value) => WriteRawByte(value);
+
     public void WriteI32(int value) => WriteVarint32((uint)((value << 1) ^ (value >> 31)));
 
     public void WriteI64(long value) => WriteVarint64((ulong)((value << 1) ^ (value >> 63)));
 
     public void WriteI16(short value) => WriteVarint32((uint)(((int)value << 1) ^ ((int)value >> 31)));
+
+    public void WriteBinary(ReadOnlySpan<byte> bytes)
+    {
+        WriteVarint32((uint)bytes.Length);
+        if (!bytes.IsEmpty)
+        {
+            Span<byte> dst = _writer.GetSpan(bytes.Length);
+            bytes.CopyTo(dst);
+            _writer.Advance(bytes.Length);
+        }
+    }
 
     public void WriteString(string value)
     {
@@ -908,6 +943,20 @@ internal ref struct ThriftSpanReader
     public short ReadI16() => (short)ZigZagDecode32((int)ReadVarint32());
     public int ReadI32() => ZigZagDecode32((int)ReadVarint32());
     public long ReadI64() => ZigZagDecode64((long)ReadVarint64());
+    public bool ReadListBoolElement() => ReadByte() == 1;
+
+    public byte[] ReadBinary()
+    {
+        int length = (int)ReadVarint32();
+        if (length < 0 || length > MaxBinaryLength)
+        {
+            throw new InvalidDataException($"Thrift binary length {length} out of valid bounds.");
+        }
+        if ((long)_offset + length > _span.Length) throw new EndOfStreamException();
+        byte[] res = _span.Slice(_offset, length).ToArray();
+        _offset += length;
+        return res;
+    }
 
     public string ReadString()
     {

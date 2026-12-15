@@ -96,6 +96,15 @@ public static class VectorizedBitUnpacker
 
     private static readonly Vector256<uint> Bit1Shifts = Vector256.Create(0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u);
     private static readonly Vector256<uint> Bit2Shifts = Vector256.Create(0u, 2u, 4u, 6u, 8u, 10u, 12u, 14u);
+    private static readonly Vector512<uint> Bit1Shifts512 = Vector512.Create(
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u,
+        8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u);
+    private static readonly Vector512<uint> Bit2Shifts512 = Vector512.Create(
+        0u, 2u, 4u, 6u, 8u, 10u, 12u, 14u,
+        16u, 18u, 20u, 22u, 24u, 26u, 28u, 30u);
+    private static readonly Vector512<uint> Bit4Shifts512 = Vector512.Create(
+        0u, 4u, 8u, 12u, 16u, 20u, 24u, 28u,
+        0u, 4u, 8u, 12u, 16u, 20u, 24u, 28u);
 
     /// <summary>
     /// Unpacks 1-bit packed integers from <paramref name="packed"/> into <paramref name="destination"/>.
@@ -109,7 +118,22 @@ public static class VectorizedBitUnpacker
         int i = 0;
         int byteIdx = 0;
 
-        if (Avx2.IsSupported && totalValues >= 8 && packed.Length >= 1)
+        if (Avx512F.IsSupported && totalValues >= 16 && packed.Length >= 2)
+        {
+            var mask1 = Vector512<uint>.One;
+            var shifts = Bit1Shifts512;
+            ref uint dstRef = ref MemoryMarshal.GetReference(destination);
+            while (i <= totalValues - 16 && byteIdx + 1 < packed.Length)
+            {
+                uint word = BinaryPrimitives.ReadUInt16LittleEndian(packed.Slice(byteIdx, 2));
+                var v = Vector512.BitwiseAnd(Avx512F.ShiftRightLogicalVariable(Vector512.Create(word), shifts), mask1);
+                v.StoreUnsafe(ref Unsafe.Add(ref dstRef, i));
+                byteIdx += 2;
+                i += 16;
+            }
+        }
+
+        if (Avx2.IsSupported && totalValues - i >= 8 && byteIdx < packed.Length)
         {
             var mask1 = Vector256<uint>.One;
             var shifts = Bit1Shifts;
@@ -159,7 +183,22 @@ public static class VectorizedBitUnpacker
         int i = 0;
         int byteIdx = 0;
 
-        if (Avx2.IsSupported && totalValues >= 8 && packed.Length >= 2)
+        if (Avx512F.IsSupported && totalValues >= 16 && packed.Length >= 4)
+        {
+            var mask2 = Vector512.Create(0x03u);
+            var shifts = Bit2Shifts512;
+            ref uint dstRef = ref MemoryMarshal.GetReference(destination);
+            while (i <= totalValues - 16 && byteIdx + 3 < packed.Length)
+            {
+                uint dword = BinaryPrimitives.ReadUInt32LittleEndian(packed.Slice(byteIdx, 4));
+                var v = Vector512.BitwiseAnd(Avx512F.ShiftRightLogicalVariable(Vector512.Create(dword), shifts), mask2);
+                v.StoreUnsafe(ref Unsafe.Add(ref dstRef, i));
+                byteIdx += 4;
+                i += 16;
+            }
+        }
+
+        if (Avx2.IsSupported && totalValues - i >= 8 && packed.Length - byteIdx >= 2)
         {
             var mask2 = Vector256.Create(0x03u);
             var shifts = Bit2Shifts;
@@ -208,7 +247,24 @@ public static class VectorizedBitUnpacker
         int i = 0;
         int byteIdx = 0;
 
-        if (Avx2.IsSupported && totalValues >= 16 && packed.Length >= 8)
+        if (Avx512F.IsSupported && totalValues >= 16 && packed.Length >= 8)
+        {
+            var mask4 = Vector512.Create(0x0Fu);
+            var shifts = Bit4Shifts512;
+            ref uint dstRef = ref MemoryMarshal.GetReference(destination);
+            while (i <= totalValues - 16 && byteIdx <= packed.Length - 8)
+            {
+                uint lo = BinaryPrimitives.ReadUInt32LittleEndian(packed.Slice(byteIdx, 4));
+                uint hi = BinaryPrimitives.ReadUInt32LittleEndian(packed.Slice(byteIdx + 4, 4));
+                Vector512<uint> srcVec = Vector512.Create(Vector256.Create(lo), Vector256.Create(hi));
+                var v = Vector512.BitwiseAnd(Avx512F.ShiftRightLogicalVariable(srcVec, shifts), mask4);
+                v.StoreUnsafe(ref Unsafe.Add(ref dstRef, i));
+                byteIdx += 8;
+                i += 16;
+            }
+        }
+
+        if (Avx2.IsSupported && totalValues - i >= 16 && packed.Length - byteIdx >= 8)
         {
             var maskLow = Vector128.Create((byte)0x0F);
             fixed (byte* pSrc = packed)
@@ -256,7 +312,24 @@ public static class VectorizedBitUnpacker
         int count = Math.Min(packed.Length, destination.Length);
         int i = 0;
 
-        if (Avx2.IsSupported && count >= 8)
+        if (Avx512F.IsSupported && count >= 16)
+        {
+            fixed (byte* pSrc = packed)
+            fixed (uint* pDst = destination)
+            {
+                int limit = count - 16;
+                for (; i <= limit; i += 16)
+                {
+                    Vector128<byte> v8 = Vector128.Load(pSrc + i);
+                    (Vector256<ushort> u16Lo, Vector256<ushort> u16Hi) = Vector256.Widen(Vector256.Create(v8, Vector128<byte>.Zero));
+                    (Vector256<uint> u32Lo, Vector256<uint> u32Hi) = Vector256.Widen(u16Lo);
+                    u32Lo.Store(pDst + i);
+                    u32Hi.Store(pDst + i + 8);
+                }
+            }
+        }
+
+        if (Avx2.IsSupported && count - i >= 8)
         {
             fixed (byte* pSrc = packed)
             fixed (uint* pDst = destination)
@@ -287,7 +360,22 @@ public static class VectorizedBitUnpacker
         int count = Math.Min(src.Length, destination.Length);
         int i = 0;
 
-        if (Avx2.IsSupported && count >= 8)
+        if (Avx512F.IsSupported && count >= 16)
+        {
+            fixed (ushort* pSrc = src)
+            fixed (uint* pDst = destination)
+            {
+                int limit = count - 16;
+                for (; i <= limit; i += 16)
+                {
+                    Vector256<ushort> v16 = Vector256.Load(pSrc + i);
+                    Vector512<uint> u32 = Vector512.Create(Vector256.WidenLower(v16), Vector256.WidenUpper(v16));
+                    u32.Store(pDst + i);
+                }
+            }
+        }
+
+        if (Avx2.IsSupported && count - i >= 8)
         {
             fixed (ushort* pSrc = src)
             fixed (uint* pDst = destination)
@@ -361,6 +449,108 @@ public static class VectorizedBitUnpacker
                 }
 
                 destination[i] = (uint)(chunk >> bitInByte) & mask;
+                bitOffset += bitWidth;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Unpacks <see cref="Span{UInt64}.Length"/> integers of bit-width <paramref name="bitWidth"/> (0 to 64) from <paramref name="packed"/>.
+    /// </summary>
+    /// <param name="packed">The bit-packed source buffer.</param>
+    /// <param name="bitWidth">The bit-width of each packed integer (0 to 64).</param>
+    /// <param name="destination">The destination span receiving unpacked 64-bit unsigned integers.</param>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void Unpack64(ReadOnlySpan<byte> packed, int bitWidth, Span<ulong> destination)
+    {
+        if ((uint)bitWidth > 64u)
+        {
+            throw new ArgumentOutOfRangeException(nameof(bitWidth), bitWidth, "Bit-width must be between 0 and 64.");
+        }
+
+        if (bitWidth == 0)
+        {
+            destination.Clear();
+            return;
+        }
+
+        long requiredBytes = ((long)destination.Length * bitWidth + 7) >> 3;
+        if (packed.Length < requiredBytes)
+        {
+            throw new ArgumentException($"Packed buffer is too short. Required: {requiredBytes}, Actual: {packed.Length}", nameof(packed));
+        }
+
+        if (bitWidth == 64)
+        {
+            int byteLen = checked(destination.Length * sizeof(ulong));
+            MemoryMarshal.Cast<byte, ulong>(packed[..byteLen]).CopyTo(destination);
+            return;
+        }
+
+        int lanes8 = destination.Length & ~7;
+        int sliceByteLen = bitWidth; // exact: (8 * bitWidth) / 8
+        int byteOffset = 0;
+        int i = 0;
+        for (; i < lanes8 && (long)byteOffset + sliceByteLen <= packed.Length; i += 8, byteOffset += sliceByteLen)
+        {
+            FastLanesBitUnpacker.Unpack8Lanes64(packed.Slice(byteOffset), destination.Slice(i, 8), bitWidth);
+        }
+
+        if (i < destination.Length)
+        {
+            UnpackGeneric64(packed.Slice(byteOffset), bitWidth, destination.Slice(i));
+        }
+    }
+
+    /// <summary>
+    /// Unpacks 64-bit integers of arbitrary <paramref name="bitWidth"/> (0 to 64) using scalar bit-slicing.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static unsafe void UnpackGeneric64(ReadOnlySpan<byte> packed, int bitWidth, Span<ulong> destination)
+    {
+        if ((uint)bitWidth > 64u)
+        {
+            throw new ArgumentOutOfRangeException(nameof(bitWidth), bitWidth, "Bit-width must be between 0 and 64.");
+        }
+
+        if (bitWidth == 0)
+        {
+            destination.Clear();
+            return;
+        }
+
+        long requiredBytes = ((long)destination.Length * bitWidth + 7) >> 3;
+        if (packed.Length < requiredBytes)
+        {
+            throw new ArgumentException($"Packed buffer is too short. Required: {requiredBytes}, Actual: {packed.Length}", nameof(packed));
+        }
+
+        ulong mask = bitWidth == 64 ? ulong.MaxValue : ((1UL << bitWidth) - 1UL);
+        int totalValues = destination.Length;
+        long bitOffset = 0;
+
+        fixed (byte* pSrc = packed)
+        {
+            for (int i = 0; i < totalValues; i++)
+            {
+                int byteOffset = (int)(bitOffset >> 3);
+                int bitInByte = (int)(bitOffset & 7);
+
+                ulong chunk = 0;
+                int bytesLeft = packed.Length - byteOffset;
+                for (int b = 0; b < 8 && b < bytesLeft; b++)
+                {
+                    chunk |= (ulong)pSrc[byteOffset + b] << (b * 8);
+                }
+
+                ulong val = (chunk >> bitInByte) & mask;
+                if (bitInByte + bitWidth > 64 && (byteOffset + 8) < packed.Length)
+                {
+                    ulong high = (ulong)pSrc[byteOffset + 8];
+                    val |= (high << (64 - bitInByte)) & mask;
+                }
+
+                destination[i] = val;
                 bitOffset += bitWidth;
             }
         }

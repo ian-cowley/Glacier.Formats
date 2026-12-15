@@ -9,41 +9,300 @@ using System.Runtime.InteropServices;
 using Glacier.Formats.Arrow;
 
 /// <summary>
-/// High-performance Parquet v1 reader supporting <see cref="CompressionCodec.Uncompressed"/> and
-/// <see cref="CompressionCodec.Snappy"/> with <c>PLAIN</c> value decoding, RLE definition levels, and multi-RowGroup merging.
+/// High-performance Apache Parquet v1/v2 reader supporting <see cref="CompressionCodec.Uncompressed"/>,
+/// <see cref="CompressionCodec.Snappy"/>, <see cref="CompressionCodec.Gzip"/>, <see cref="CompressionCodec.Brotli"/>,
+/// <see cref="CompressionCodec.Lz4"/>, <see cref="CompressionCodec.Lz4Raw"/>, and <see cref="CompressionCodec.Zstd"/>;
+/// encodings <c>PLAIN</c>, <c>RLE_DICTIONARY</c>/<c>PLAIN_DICTIONARY</c>, <c>DELTA_BINARY_PACKED</c>,
+/// <c>DELTA_LENGTH_BYTE_ARRAY</c>, <c>DELTA_BYTE_ARRAY</c>, <c>BYTE_STREAM_SPLIT</c>, and <c>RLE</c>;
+/// <see cref="PageType.DataPage"/> &amp; <see cref="PageType.DataPageV2"/>; nested <c>Struct</c>/<c>List</c>/<c>Map</c>;
+/// and row-group / page-index / Bloom-filter predicate pruning.
 /// </summary>
-public static class ParquetReader
+public static partial class ParquetReader
 {
     private static ReadOnlySpan<byte> Magic => "PAR1"u8;
 
-    /// <summary>
-    /// Reads a Parquet v1 file from <paramref name="filePath"/> into an <see cref="ArrowRecordBatch"/>.
-    /// </summary>
-    /// <param name="filePath">The source Parquet file path.</param>
-    /// <returns>The decoded <see cref="ArrowRecordBatch"/>.</returns>
+    /// <summary>Reads a Parquet file from <paramref name="filePath"/> into an <see cref="ArrowRecordBatch"/>.</summary>
     public static ArrowRecordBatch ReadFile(string filePath)
+        => ReadFile(filePath, options: null);
+
+    /// <summary>Reads a Parquet file from <paramref name="filePath"/> with optional projection and predicate pruning.</summary>
+    public static ArrowRecordBatch ReadFile(string filePath, ParquetReadOptions? options)
     {
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return ReadStream(fs);
+        return ReadStream(fs, options);
     }
 
-    /// <summary>
-    /// Reads a Parquet v1 payload from an in-memory <see cref="ReadOnlyMemory{Byte}"/> buffer without copying the file.
-    /// </summary>
-    /// <param name="memory">The Parquet file bytes.</param>
-    /// <returns>The decoded <see cref="ArrowRecordBatch"/>.</returns>
+    /// <summary>Reads a Parquet payload from an in-memory <see cref="ReadOnlyMemory{Byte}"/> buffer.</summary>
     public static ArrowRecordBatch ReadBytes(ReadOnlyMemory<byte> memory)
+        => ReadBytes(memory, options: null);
+
+    /// <summary>Reads a Parquet payload from <paramref name="memory"/> with optional projection and predicate pruning.</summary>
+    public static ArrowRecordBatch ReadBytes(ReadOnlyMemory<byte> memory, ParquetReadOptions? options)
     {
         using var ms = new ReadOnlyMemoryStream(memory);
-        return ReadStream(ms);
+        return ReadStream(ms, options);
     }
 
-    /// <summary>
-    /// Reads a Parquet v1 file from a seekable <see cref="Stream"/> into an <see cref="ArrowRecordBatch"/>.
-    /// </summary>
-    /// <param name="stream">The readable seekable stream containing Parquet data.</param>
-    /// <returns>The decoded <see cref="ArrowRecordBatch"/>.</returns>
+    /// <summary>Reads a Parquet file from a seekable <see cref="Stream"/> into an <see cref="ArrowRecordBatch"/>.</summary>
     public static ArrowRecordBatch ReadStream(Stream stream)
+        => ReadStream(stream, options: null);
+
+    /// <summary>Inspects Parquet footer metadata and schema without decoding column pages.</summary>
+    public static ParquetFileMetadataInfo InspectMetadata(string filePath)
+    {
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return InspectMetadata(fs);
+    }
+
+    /// <summary>Inspects Parquet footer metadata and schema from an in-memory buffer.</summary>
+    public static ParquetFileMetadataInfo InspectMetadata(ReadOnlyMemory<byte> memory)
+    {
+        using var ms = new ReadOnlyMemoryStream(memory);
+        return InspectMetadata(ms);
+    }
+
+    /// <summary>Inspects Parquet footer metadata and schema from a seekable stream.</summary>
+    public static ParquetFileMetadataInfo InspectMetadata(Stream stream)
+    {
+        FileMetaData fileMeta = ReadFooterMetaData(stream);
+        var tree = ParquetSchemaTree.FromFileMetaData(fileMeta.Schema);
+        return new ParquetFileMetadataInfo(fileMeta, tree.ArrowSchema, fileMeta.RowGroups.Count);
+    }
+
+    /// <summary>Reads a <see cref="ColumnIndex"/> referenced by <paramref name="chunk"/>, or <c>null</c> if absent.</summary>
+    public static ColumnIndex? ReadColumnIndex(Stream stream, ColumnChunk chunk)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(chunk);
+        if (!chunk.ColumnIndexOffset.HasValue || !chunk.ColumnIndexLength.HasValue || chunk.ColumnIndexLength.Value <= 0)
+        {
+            return null;
+        }
+
+        byte[] buf = ArrayPool<byte>.Shared.Rent(chunk.ColumnIndexLength.Value);
+        try
+        {
+            stream.Seek(chunk.ColumnIndexOffset.Value, SeekOrigin.Begin);
+            Span<byte> span = buf.AsSpan(0, chunk.ColumnIndexLength.Value);
+            stream.ReadExactly(span);
+            return ParquetThriftCodec.ReadColumnIndex(span);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    /// <summary>Reads an <see cref="OffsetIndex"/> referenced by <paramref name="chunk"/>, or <c>null</c> if absent.</summary>
+    public static OffsetIndex? ReadOffsetIndex(Stream stream, ColumnChunk chunk)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(chunk);
+        if (!chunk.OffsetIndexOffset.HasValue || !chunk.OffsetIndexLength.HasValue || chunk.OffsetIndexLength.Value <= 0)
+        {
+            return null;
+        }
+
+        byte[] buf = ArrayPool<byte>.Shared.Rent(chunk.OffsetIndexLength.Value);
+        try
+        {
+            stream.Seek(chunk.OffsetIndexOffset.Value, SeekOrigin.Begin);
+            Span<byte> span = buf.AsSpan(0, chunk.OffsetIndexLength.Value);
+            stream.ReadExactly(span);
+            return ParquetThriftCodec.ReadOffsetIndex(span);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    /// <summary>Reads a Split Block <see cref="ParquetBloomFilter"/> referenced by <paramref name="chunk"/>, or <c>null</c> if absent.</summary>
+    public static ParquetBloomFilter? ReadBloomFilter(Stream stream, ColumnChunk chunk)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(chunk);
+        var meta = chunk.MetaData;
+        if (meta == null || !meta.BloomFilterOffset.HasValue || meta.BloomFilterOffset.Value <= 0)
+        {
+            return null;
+        }
+
+        stream.Seek(meta.BloomFilterOffset.Value, SeekOrigin.Begin);
+        var thriftReader = new ThriftCompactReader(stream);
+        var header = ParquetThriftCodec.ReadBloomFilterHeader(thriftReader);
+        if (header.Algorithm != BloomFilterAlgorithm.SplitBlock ||
+            header.Hash != BloomFilterHash.XxHash ||
+            header.Compression != BloomFilterCompression.Uncompressed ||
+            header.NumBytes <= 0)
+        {
+            return null;
+        }
+
+        byte[] bitset = ArrayPool<byte>.Shared.Rent(header.NumBytes);
+        try
+        {
+            Span<byte> span = bitset.AsSpan(0, header.NumBytes);
+            stream.ReadExactly(span);
+            return ParquetBloomFilter.FromBitset(span);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(bitset);
+        }
+    }
+
+    /// <summary>Reads a Parquet file from a seekable <see cref="Stream"/> with optional projection and predicate pruning.</summary>
+    public static ArrowRecordBatch ReadStream(Stream stream, ParquetReadOptions? options)
+    {
+        FileMetaData fileMeta = ReadFooterMetaData(stream);
+
+        if (fileMeta.RowGroups.Count == 0 || fileMeta.Schema.Count <= 1)
+        {
+            return new ArrowRecordBatch(new ArrowSchema([]), 0, []);
+        }
+
+        var schemaTree = ParquetSchemaTree.FromFileMetaData(fileMeta.Schema);
+        var fullSchema = schemaTree.ArrowSchema;
+        int totalDeclaredRows = checked((int)fileMeta.NumRows);
+        if (totalDeclaredRows < 0)
+        {
+            throw new InvalidDataException($"Invalid negative Parquet NumRows: {totalDeclaredRows}.");
+        }
+
+        long rgRowSum = 0;
+        for (int rgIdx = 0; rgIdx < fileMeta.RowGroups.Count; rgIdx++)
+        {
+            var rg = fileMeta.RowGroups[rgIdx];
+            if (rg.NumRows < 0)
+            {
+                throw new InvalidDataException($"RowGroup {rgIdx} has negative NumRows: {rg.NumRows}.");
+            }
+            if (rg.Columns.Count < schemaTree.Leaves.Count)
+            {
+                throw new InvalidDataException($"RowGroup {rgIdx} column count ({rg.Columns.Count}) is less than schema leaf count ({schemaTree.Leaves.Count}).");
+            }
+            rgRowSum = checked(rgRowSum + rg.NumRows);
+        }
+
+        if (rgRowSum != totalDeclaredRows)
+        {
+            throw new InvalidDataException($"Sum of RowGroup NumRows ({rgRowSum}) does not match FileMetaData.NumRows ({totalDeclaredRows}).");
+        }
+
+        // Resolve projection
+        List<int> selectedTopIndices;
+        ArrowSchema outputSchema;
+        if (options?.Columns is { Count: > 0 } requestedCols)
+        {
+            selectedTopIndices = new List<int>(requestedCols.Count);
+            var outFields = new List<ArrowField>(requestedCols.Count);
+            for (int i = 0; i < requestedCols.Count; i++)
+            {
+                int idx = fullSchema.GetFieldIndex(requestedCols[i]);
+                if (idx < 0)
+                {
+                    throw new KeyNotFoundException($"Projected column '{requestedCols[i]}' not found in Parquet schema.");
+                }
+                selectedTopIndices.Add(idx);
+                outFields.Add(fullSchema.GetField(idx));
+            }
+            outputSchema = new ArrowSchema(outFields);
+        }
+        else
+        {
+            selectedTopIndices = new List<int>(schemaTree.TopLevelNodes.Count);
+            for (int i = 0; i < schemaTree.TopLevelNodes.Count; i++) selectedTopIndices.Add(i);
+            outputSchema = fullSchema;
+        }
+
+        // Row-group and page-index pruning
+        var activeRowGroups = new List<(RowGroup RowGroup, HashSet<int>? SurvivingPagesIfAligned)>(fileMeta.RowGroups.Count);
+        int outputTotalRows = 0;
+
+        for (int rgIdx = 0; rgIdx < fileMeta.RowGroups.Count; rgIdx++)
+        {
+            var rg = fileMeta.RowGroups[rgIdx];
+            if (options?.Predicate != null)
+            {
+                bool keepRg = EvaluateRowGroupPredicate(stream, schemaTree, rg, options.Predicate, options.UseBloomFilters);
+                if (!keepRg)
+                {
+                    continue;
+                }
+
+                if (options.UsePageIndex && schemaTree.IsFlat)
+                {
+                    var pageResult = EvaluatePageIndexPruning(stream, schemaTree, rg, selectedTopIndices, options.Predicate);
+                    if (pageResult.SkipEntireRowGroup)
+                    {
+                        continue;
+                    }
+                    if (pageResult.AlignedSurvivingPages != null)
+                    {
+                        activeRowGroups.Add((rg, pageResult.AlignedSurvivingPages));
+                        outputTotalRows = checked(outputTotalRows + pageResult.AlignedSurvivingRowCount);
+                        continue;
+                    }
+                }
+            }
+
+            activeRowGroups.Add((rg, null));
+            outputTotalRows = checked(outputTotalRows + (int)rg.NumRows);
+        }
+
+        if (activeRowGroups.Count == 0)
+        {
+            var emptyCols = new ArrowColumn[outputSchema.FieldCount];
+            for (int c = 0; c < outputSchema.FieldCount; c++)
+            {
+                emptyCols[c] = BuildEmptyArrowColumn(outputSchema.GetField(c));
+            }
+            return new ArrowRecordBatch(outputSchema, 0, emptyCols);
+        }
+
+        // Flat fast path when all selected top-level nodes are flat leaves (MaxRepLevel == 0 && MaxDefLevel <= 1)
+        bool allSelectedFlat = true;
+        for (int i = 0; i < selectedTopIndices.Count; i++)
+        {
+            var node = schemaTree.TopLevelNodes[selectedTopIndices[i]];
+            if (node.Kind != ParquetNodeKind.Leaf || node.MaxRepLevel > 0 || node.MaxDefLevel > 1)
+            {
+                allSelectedFlat = false;
+                break;
+            }
+        }
+
+        if (allSelectedFlat)
+        {
+            var columns = new ArrowColumn[selectedTopIndices.Count];
+            for (int i = 0; i < selectedTopIndices.Count; i++)
+            {
+                var node = schemaTree.TopLevelNodes[selectedTopIndices[i]];
+                columns[i] = DecodeFlatLeafColumnAcrossRowGroups(stream, activeRowGroups, node, outputTotalRows);
+            }
+            return new ArrowRecordBatch(outputSchema, outputTotalRows, columns);
+        }
+
+        // Nested Dremel materialization per row group, then concatenate if multiple row groups
+        if (activeRowGroups.Count == 1)
+        {
+            var rg = activeRowGroups[0].RowGroup;
+            var cols = MaterializeNestedRowGroup(stream, schemaTree, selectedTopIndices, rg);
+            return new ArrowRecordBatch(outputSchema, (int)rg.NumRows, cols);
+        }
+
+        var perRgBatches = new List<ArrowRecordBatch>(activeRowGroups.Count);
+        for (int r = 0; r < activeRowGroups.Count; r++)
+        {
+            var rg = activeRowGroups[r].RowGroup;
+            var cols = MaterializeNestedRowGroup(stream, schemaTree, selectedTopIndices, rg);
+            perRgBatches.Add(new ArrowRecordBatch(outputSchema, (int)rg.NumRows, cols));
+        }
+        return ConcatenateBatches(outputSchema, perRgBatches, outputTotalRows);
+    }
+
+    private static FileMetaData ReadFooterMetaData(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
@@ -52,7 +311,6 @@ public static class ParquetReader
             throw new InvalidDataException("Stream too small to be a valid Parquet file.");
         }
 
-        // 1. Verify header magic
         stream.Seek(0, SeekOrigin.Begin);
         Span<byte> headMagic = stackalloc byte[4];
         stream.ReadExactly(headMagic);
@@ -61,7 +319,6 @@ public static class ParquetReader
             throw new InvalidDataException("Invalid Parquet file: header magic 'PAR1' mismatch.");
         }
 
-        // 2. Read footer magic and metadata length
         stream.Seek(stream.Length - 8, SeekOrigin.Begin);
         Span<byte> footer = stackalloc byte[8];
         stream.ReadExactly(footer);
@@ -78,424 +335,17 @@ public static class ParquetReader
             throw new InvalidDataException("Invalid Parquet metadata length.");
         }
 
-        // 3. Read FileMetaData using pooled buffer + span Thrift reader
         stream.Seek(metaOffset, SeekOrigin.Begin);
-        FileMetaData fileMeta;
         byte[] metaBytes = ArrayPool<byte>.Shared.Rent((int)metaLen);
         try
         {
             Span<byte> metaSpan = metaBytes.AsSpan(0, (int)metaLen);
             stream.ReadExactly(metaSpan);
-            fileMeta = ParquetThriftCodec.ReadFileMetaData(metaSpan);
+            return ParquetThriftCodec.ReadFileMetaData(metaSpan);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(metaBytes);
         }
-
-        if (fileMeta.RowGroups.Count == 0 || fileMeta.Schema.Count <= 1)
-        {
-            return new ArrowRecordBatch(new ArrowSchema([]), 0, []);
-        }
-
-        // 4. Construct ArrowSchema from Parquet SchemaElements
-        var fields = new List<ArrowField>(fileMeta.Schema.Count - 1);
-        for (int i = 1; i < fileMeta.Schema.Count; i++)
-        {
-            var elem = fileMeta.Schema[i];
-            var arrowType = MapParquetTypeToArrow(elem.Type ?? ParquetType.ByteArray);
-            bool isNullable = elem.RepetitionType == FieldRepetitionType.Optional;
-            fields.Add(new ArrowField(elem.Name, arrowType, isNullable));
-        }
-
-        var schema = new ArrowSchema(fields);
-        int totalRows = checked((int)fileMeta.NumRows);
-        if (totalRows < 0)
-        {
-            throw new InvalidDataException($"Invalid negative Parquet NumRows: {totalRows}.");
-        }
-
-        long rgRowSum = 0;
-        for (int rgIdx = 0; rgIdx < fileMeta.RowGroups.Count; rgIdx++)
-        {
-            var rg = fileMeta.RowGroups[rgIdx];
-            if (rg.NumRows < 0)
-            {
-                throw new InvalidDataException($"RowGroup {rgIdx} has negative NumRows: {rg.NumRows}.");
-            }
-            if (rg.Columns.Count < fields.Count)
-            {
-                throw new InvalidDataException($"RowGroup {rgIdx} column count ({rg.Columns.Count}) is less than schema field count ({fields.Count}).");
-            }
-            rgRowSum = checked(rgRowSum + rg.NumRows);
-        }
-
-        if (rgRowSum != totalRows)
-        {
-            throw new InvalidDataException($"Sum of RowGroup NumRows ({rgRowSum}) does not match FileMetaData.NumRows ({totalRows}).");
-        }
-
-        var columns = new ArrowColumn[fields.Count];
-        for (int colIdx = 0; colIdx < fields.Count; colIdx++)
-        {
-            columns[colIdx] = DecodeColumnAcrossRowGroups(stream, fileMeta.RowGroups, colIdx, fields[colIdx], totalRows);
-        }
-
-        return new ArrowRecordBatch(schema, totalRows, columns);
     }
-
-    private static ArrowColumn DecodeColumnAcrossRowGroups(
-        Stream stream,
-        List<RowGroup> rowGroups,
-        int colIdx,
-        ArrowField field,
-        int totalRows)
-    {
-        bool isByteArray = field.DataType.Id is ArrowTypeId.Utf8 or ArrowTypeId.Binary;
-        bool isBool = field.DataType.Id == ArrowTypeId.Boolean;
-        int elemWidth = field.DataType.ByteWidth;
-
-        byte[]? nullBitmap = null;
-        int totalNullCount = 0;
-        int rowCursor = 0;
-
-        byte[]? offsetsBytes = isByteArray ? GC.AllocateUninitializedArray<byte>(checked((totalRows + 1) * sizeof(int))) : null;
-        using var stringDataWriter = isByteArray ? new PooledBufferWriter(Math.Max(totalRows * 8, 256)) : null;
-        byte[]? boolBytes = isBool ? new byte[(totalRows + 7) >> 3] : null;
-        byte[]? fixedBytes = (!isByteArray && !isBool) ? new byte[checked(totalRows * elemWidth)] : null;
-
-        var thriftReader = new ThriftCompactReader(stream);
-
-        for (int rgIdx = 0; rgIdx < rowGroups.Count; rgIdx++)
-        {
-            var rg = rowGroups[rgIdx];
-            int rgRows = checked((int)rg.NumRows);
-            var chunk = rg.Columns[colIdx];
-            var colMeta = chunk.MetaData ?? throw new InvalidDataException("Missing Parquet ColumnMetaData.");
-
-            if (colMeta.DataPageOffset < 4 || colMeta.DataPageOffset >= stream.Length)
-            {
-                throw new InvalidDataException("Invalid Parquet DataPageOffset.");
-            }
-
-            stream.Seek(colMeta.DataPageOffset, SeekOrigin.Begin);
-            int rgRowsRead = 0;
-
-            do
-            {
-                var pageHeader = ParquetThriftCodec.ReadPageHeader(thriftReader);
-                if (pageHeader.Type != PageType.DataPage || pageHeader.DataPageHeader == null)
-                {
-                    throw new InvalidDataException($"Expected DataPage header, got {pageHeader.Type}.");
-                }
-
-                var dph = pageHeader.DataPageHeader;
-                if (dph.Encoding != ParquetEncoding.Plain)
-                {
-                    throw new NotSupportedException($"Unsupported Parquet page encoding '{dph.Encoding}'. Only PLAIN is supported.");
-                }
-
-                if (dph.NumValues < 0 || (long)rgRowsRead + dph.NumValues > rgRows)
-                {
-                    throw new InvalidDataException($"Invalid Parquet DataPage NumValues ({dph.NumValues}) for remaining RowGroup rows ({rgRows - rgRowsRead}).");
-                }
-
-                if (pageHeader.CompressedPageSize < 0 || pageHeader.UncompressedPageSize < 0)
-                {
-                    throw new InvalidDataException("Invalid negative Parquet page size.");
-                }
-
-                int compSize = pageHeader.CompressedPageSize;
-                int uncompSize = pageHeader.UncompressedPageSize;
-                byte[]? compBuf = compSize > 0 ? ArrayPool<byte>.Shared.Rent(compSize) : null;
-                byte[]? uncompBuf = null;
-
-                try
-                {
-                    Span<byte> compSpan = compBuf != null ? compBuf.AsSpan(0, compSize) : Span<byte>.Empty;
-                    if (compSize > 0)
-                    {
-                        stream.ReadExactly(compSpan);
-                    }
-
-                    ReadOnlySpan<byte> pageSpan;
-                    if (colMeta.Codec == CompressionCodec.Snappy)
-                    {
-                        uncompBuf = uncompSize > 0 ? ArrayPool<byte>.Shared.Rent(uncompSize) : null;
-                        Span<byte> decompSpan = uncompBuf != null ? uncompBuf.AsSpan(0, uncompSize) : Span<byte>.Empty;
-                        int decodedLen = SnappyCodec.Decompress(compSpan, decompSpan);
-                        if (decodedLen != uncompSize)
-                        {
-                            throw new InvalidDataException(
-                                $"Parquet Snappy page size mismatch: expected {uncompSize} bytes, decoded {decodedLen} bytes.");
-                        }
-                        pageSpan = decompSpan;
-                    }
-                    else if (colMeta.Codec == CompressionCodec.Uncompressed)
-                    {
-                        if (compSize != uncompSize)
-                        {
-                            throw new InvalidDataException("Uncompressed Parquet page size mismatch.");
-                        }
-                        pageSpan = compSpan;
-                    }
-                    else
-                    {
-                        throw new NotSupportedException($"Unsupported Parquet compression codec '{colMeta.Codec}'.");
-                    }
-
-                    int pageValues = dph.NumValues;
-                    if (field.IsNullable)
-                    {
-                        if (dph.DefinitionLevelEncoding != ParquetEncoding.Rle)
-                        {
-                            throw new NotSupportedException($"Unsupported Parquet definition level encoding '{dph.DefinitionLevelEncoding}'.");
-                        }
-
-                        if (pageValues > 0)
-                        {
-                            if (pageSpan.Length < 4)
-                            {
-                                throw new InvalidDataException("Truncated Parquet RLE definition level length prefix.");
-                            }
-
-                            int rleLen = BinaryPrimitives.ReadInt32LittleEndian(pageSpan[..4]);
-                            if (rleLen < 0 || 4L + rleLen > pageSpan.Length)
-                            {
-                                throw new InvalidDataException($"Invalid Parquet RLE definition level length ({rleLen}).");
-                            }
-
-                            uint[] defLevelsArr = ArrayPool<uint>.Shared.Rent(pageValues);
-                            try
-                            {
-                                Span<uint> defLevels = defLevelsArr.AsSpan(0, pageValues);
-                                int decodedLevels = ParquetRleCodec.Decode(pageSpan.Slice(4, rleLen), 1, defLevels);
-                                if (decodedLevels != pageValues)
-                                {
-                                    throw new InvalidDataException($"Parquet definition level count mismatch: expected {pageValues}, decoded {decodedLevels}.");
-                                }
-
-                                int pageNulls = 0;
-                                for (int r = 0; r < pageValues; r++)
-                                {
-                                    uint lvl = defLevels[r];
-                                    if (lvl > 1u)
-                                    {
-                                        throw new InvalidDataException($"Corrupt Parquet definition level {lvl} for max_definition_level=1.");
-                                    }
-                                    if (lvl == 0u) pageNulls++;
-                                }
-
-                                if (pageNulls > 0)
-                                {
-                                    nullBitmap ??= AllocateBitmapWithLeadingOnes(totalRows, rowCursor);
-                                    for (int r = 0; r < pageValues; r++)
-                                    {
-                                        if (defLevels[r] != 0u)
-                                        {
-                                            int globalRow = rowCursor + r;
-                                            nullBitmap[globalRow >> 3] |= (byte)(1 << (globalRow & 7));
-                                        }
-                                    }
-                                    totalNullCount += pageNulls;
-                                }
-                                else if (nullBitmap != null)
-                                {
-                                    MarkRangeValid(nullBitmap, rowCursor, pageValues);
-                                }
-
-                                ReadOnlySpan<byte> valuesSpan = pageSpan.Slice(4 + rleLen);
-                                int nonNullCount = pageValues - pageNulls;
-                                DecodePlainValues(
-                                    field,
-                                    valuesSpan,
-                                    pageValues,
-                                    nonNullCount,
-                                    pageNulls > 0 ? defLevels : ReadOnlySpan<uint>.Empty,
-                                    rowCursor,
-                                    offsetsBytes,
-                                    stringDataWriter,
-                                    boolBytes,
-                                    fixedBytes);
-                            }
-                            finally
-                            {
-                                ArrayPool<uint>.Shared.Return(defLevelsArr);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        if (pageValues > 0)
-                        {
-                            DecodePlainValues(
-                                field,
-                                pageSpan,
-                                pageValues,
-                                pageValues,
-                                ReadOnlySpan<uint>.Empty,
-                                rowCursor,
-                                offsetsBytes,
-                                stringDataWriter,
-                                boolBytes,
-                                fixedBytes);
-                        }
-                    }
-
-                    rowCursor += pageValues;
-                    rgRowsRead += pageValues;
-                }
-                finally
-                {
-                    if (uncompBuf != null) ArrayPool<byte>.Shared.Return(uncompBuf);
-                    if (compBuf != null) ArrayPool<byte>.Shared.Return(compBuf);
-                }
-            } while (rgRowsRead < rgRows);
-        }
-
-        ReadOnlyMemory<byte> nullMemory = totalNullCount > 0 ? nullBitmap! : ReadOnlyMemory<byte>.Empty;
-
-        if (isByteArray)
-        {
-            MemoryMarshal.Cast<byte, int>(offsetsBytes!.AsSpan())[totalRows] = stringDataWriter!.WrittenCount;
-            byte[] dataBytes = stringDataWriter.WrittenCount == 0 ? [] : stringDataWriter.WrittenSpan.ToArray();
-            return new ArrowColumn(field, totalRows, totalNullCount, nullMemory, offsetsBytes!, dataBytes);
-        }
-
-        if (isBool)
-        {
-            return new ArrowColumn(field, totalRows, totalNullCount, nullMemory, ReadOnlyMemory<byte>.Empty, boolBytes!);
-        }
-
-        return new ArrowColumn(field, totalRows, totalNullCount, nullMemory, ReadOnlyMemory<byte>.Empty, fixedBytes!);
-    }
-
-    private static void DecodePlainValues(
-        ArrowField field,
-        ReadOnlySpan<byte> valuesSpan,
-        int pageValues,
-        int nonNullCount,
-        ReadOnlySpan<uint> defLevels,
-        int rowCursor,
-        byte[]? offsetsBytes,
-        PooledBufferWriter? stringDataWriter,
-        byte[]? boolBytes,
-        byte[]? fixedBytes)
-    {
-        bool hasNulls = !defLevels.IsEmpty;
-
-        if (field.DataType.Id is ArrowTypeId.Utf8 or ArrowTypeId.Binary)
-        {
-            Span<int> offsets = MemoryMarshal.Cast<byte, int>(offsetsBytes!.AsSpan());
-            int srcOffset = 0;
-
-            for (int r = 0; r < pageValues; r++)
-            {
-                offsets[rowCursor + r] = stringDataWriter!.WrittenCount;
-                if (hasNulls && defLevels[r] == 0u)
-                {
-                    continue;
-                }
-
-                if (srcOffset + 4 > valuesSpan.Length)
-                {
-                    throw new InvalidDataException("Truncated PLAIN ByteArray length prefix in Parquet page.");
-                }
-
-                int len = BinaryPrimitives.ReadInt32LittleEndian(valuesSpan.Slice(srcOffset, 4));
-                srcOffset += 4;
-                if (len < 0 || (long)srcOffset + len > valuesSpan.Length)
-                {
-                    throw new InvalidDataException("Invalid PLAIN ByteArray element length in Parquet page.");
-                }
-
-                if (len > 0)
-                {
-                    Span<byte> dst = stringDataWriter.GetSpan(len);
-                    valuesSpan.Slice(srcOffset, len).CopyTo(dst);
-                    stringDataWriter.Advance(len);
-                    srcOffset += len;
-                }
-            }
-            return;
-        }
-
-        if (field.DataType.Id == ArrowTypeId.Boolean)
-        {
-            int neededBytes = (nonNullCount + 7) >> 3;
-            if (valuesSpan.Length < neededBytes)
-            {
-                throw new InvalidDataException("Truncated Parquet boolean column page.");
-            }
-
-            if (!hasNulls && (rowCursor & 7) == 0)
-            {
-                valuesSpan[..neededBytes].CopyTo(boolBytes!.AsSpan(rowCursor >> 3));
-                return;
-            }
-
-            int srcBit = 0;
-            for (int r = 0; r < pageValues; r++)
-            {
-                if (hasNulls && defLevels[r] == 0u) continue;
-                bool bit = (valuesSpan[srcBit >> 3] & (1 << (srcBit & 7))) != 0;
-                srcBit++;
-                if (bit)
-                {
-                    int globalRow = rowCursor + r;
-                    boolBytes![globalRow >> 3] |= (byte)(1 << (globalRow & 7));
-                }
-            }
-            return;
-        }
-
-        int elemWidth = field.DataType.ByteWidth;
-        int neededFixed = checked(nonNullCount * elemWidth);
-        if (valuesSpan.Length < neededFixed)
-        {
-            throw new InvalidDataException("Truncated Parquet fixed-width column page.");
-        }
-
-        if (!hasNulls)
-        {
-            valuesSpan[..neededFixed].CopyTo(fixedBytes!.AsSpan(checked(rowCursor * elemWidth)));
-            return;
-        }
-
-        int srcByte = 0;
-        for (int r = 0; r < pageValues; r++)
-        {
-            if (defLevels[r] == 0u) continue;
-            int dstByte = checked((rowCursor + r) * elemWidth);
-            valuesSpan.Slice(srcByte, elemWidth).CopyTo(fixedBytes!.AsSpan(dstByte, elemWidth));
-            srcByte += elemWidth;
-        }
-    }
-
-    private static byte[] AllocateBitmapWithLeadingOnes(int totalRows, int validPrefixRows)
-    {
-        byte[] bitmap = new byte[(totalRows + 7) >> 3];
-        MarkRangeValid(bitmap, 0, validPrefixRows);
-        return bitmap;
-    }
-
-    private static void MarkRangeValid(byte[] bitmap, int startRow, int count)
-    {
-        for (int i = 0; i < count; i++)
-        {
-            int row = startRow + i;
-            bitmap[row >> 3] |= (byte)(1 << (row & 7));
-        }
-    }
-
-    private static ArrowType MapParquetTypeToArrow(ParquetType pType) => pType switch
-    {
-        ParquetType.Boolean => ArrowType.Boolean,
-        ParquetType.Int32 => ArrowType.Int32,
-        ParquetType.Int64 => ArrowType.Int64,
-        ParquetType.Float => ArrowType.Float,
-        ParquetType.Double => ArrowType.Double,
-        ParquetType.ByteArray => ArrowType.Utf8,
-        _ => ArrowType.Utf8
-    };
 }

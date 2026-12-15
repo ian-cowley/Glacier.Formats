@@ -7,26 +7,34 @@
     <LangVersion>preview</LangVersion>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <TieredPGO>true</TieredPGO>
     <NoWarn>$(NoWarn);CS8981</NoWarn>
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Formats</PackageId>
-    <Version>1.0.1</Version>
-    <PackageReleaseNotes>v1.0.1: Hardened Glacier Compact Columnar IPC v1 framing, Parquet v1 RLE nullable definition levels, SnappyCodec ArrayPool/XOR optimization, canonical FastLanesBitUnpacker, and hardware Crc32c.</PackageReleaseNotes>
+    <Version>2.0.0</Version>
+    <PackageReleaseNotes>v2.0.0: Full Apache Parquet v1/v2 encodings (RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT), DataPageV2, ZSTD/GZIP/LZ4_RAW/Brotli/Snappy codecs, nested Struct/List/Map Dremel shredding, RowGroup/PageIndex min-max pruning &amp; Split Block Bloom Filters (XxHash64), Compact IPC v2 LZ4/Zstd buffer compression + standard Apache Arrow FlatBuffers IPC, and expanded AVX2/AVX-512F FastLanes SIMD unpacking.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
-    <Description>Pure C# .NET 10 Zero-Dependency Columnar Interchange Formats: Glacier Compact Columnar IPC v1 (Arrow-inspired columnar buffers with custom 16B header + 36B descriptor framing; not FlatBuffers wire-compatible), Parquet v1 reader/writer (Uncompressed/Snappy, PLAIN + RLE definition levels), FastLanesBitUnpacker, and hardware Crc32c.</Description>
+    <Description>Pure C# .NET 10 Native AOT Columnar Interchange Formats: Apache Parquet v1/v2 reader/writer (Uncompressed, Snappy, Zstd, Gzip, Brotli, LZ4/LZ4_RAW; PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT; DataPageV2; nested Struct/List/Map; PageIndex &amp; Split Block Bloom Filters), Glacier Compact Columnar IPC v1/v2 &amp; Apache Arrow FlatBuffers IPC (LZ4_FRAME/ZSTD), AVX-512/AVX2 FastLanesBitUnpacker, and hardware Crc32c / XxHash64.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/ian-cowley/Glacier.Formats</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ian-cowley/Glacier.Formats.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>glacier;columnar;ipc;parquet;snappy;thrift;fastlanes;crc32c;simd;net10;aot</PackageTags>
+    <PackageTags>glacier;columnar;ipc;arrow;parquet;zstd;lz4;snappy;thrift;fastlanes;bloomfilter;crc32c;xxhash64;simd;net10;aot</PackageTags>
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="K4os.Compression.LZ4" />
+    <PackageReference Include="ZstdSharp.Port" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="Glacier.Formats.Tests" />
+    <InternalsVisibleTo Include="Glacier.Formats.Benchmarks" />
     <InternalsVisibleTo Include="Glacier.Storage" />
   </ItemGroup>
 </Project>

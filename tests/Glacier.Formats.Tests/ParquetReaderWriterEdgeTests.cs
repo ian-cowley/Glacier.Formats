@@ -167,9 +167,9 @@ public class ParquetReaderWriterEdgeTests
 
         // Writer rejects unsupported codecs instead of emitting corrupt uncompressed-labeled pages
         var batch = CreateSampleBatch(3, 0, true);
-        Assert.Throws<NotSupportedException>(() => ParquetWriter.WriteToBytes(batch, CompressionCodec.Gzip));
+        Assert.Throws<NotSupportedException>(() => ParquetWriter.WriteToBytes(batch, CompressionCodec.Lzo));
 
-        // Construct a synthetic Gzip-labeled Parquet buffer to verify ParquetReader also rejects unsupported codecs
+        // Construct a synthetic LZO-labeled Parquet buffer to verify ParquetReader also rejects unsupported codecs
         using var gzMs = new MemoryStream();
         gzMs.Write("PAR1"u8);
         long chunkStart = gzMs.Position;
@@ -211,7 +211,7 @@ public class ParquetReaderWriterEdgeTests
                                 Type = ParquetType.Int32,
                                 Encodings = [ParquetEncoding.Plain],
                                 PathInSchema = ["a"],
-                                Codec = CompressionCodec.Gzip,
+                                Codec = CompressionCodec.Lzo,
                                 NumValues = 3,
                                 TotalUncompressedSize = rawPayload.Length,
                                 TotalCompressedSize = rawPayload.Length,
