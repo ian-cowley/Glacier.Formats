@@ -100,13 +100,83 @@ public readonly struct ParquetValue : IComparable<ParquetValue>, IEquatable<Parq
         }
     }
 
+    internal bool IsNaN => Kind switch
+    {
+        ValueKind.Float => float.IsNaN(AsFloat()),
+        ValueKind.Double => double.IsNaN(AsDouble()),
+        _ => false
+    };
+
+    /// <summary>Encodes this value in canonical Parquet PLAIN little-endian representation matching <paramref name="physicalType"/> when possible.</summary>
+    internal bool TryToPlainBytesForType(ParquetType physicalType, out byte[] bytes)
+    {
+        switch (physicalType)
+        {
+            case ParquetType.Int32 when Kind == ValueKind.Int32:
+                bytes = new byte[4];
+                BinaryPrimitives.WriteInt32LittleEndian(bytes, AsInt32());
+                return true;
+            case ParquetType.Int32 when Kind == ValueKind.Int64:
+            {
+                long v = AsInt64();
+                if (v < int.MinValue || v > int.MaxValue) { bytes = []; return false; }
+                bytes = new byte[4];
+                BinaryPrimitives.WriteInt32LittleEndian(bytes, (int)v);
+                return true;
+            }
+            case ParquetType.Int64 when Kind == ValueKind.Int64:
+                bytes = new byte[8];
+                BinaryPrimitives.WriteInt64LittleEndian(bytes, AsInt64());
+                return true;
+            case ParquetType.Int64 when Kind == ValueKind.Int32:
+                bytes = new byte[8];
+                BinaryPrimitives.WriteInt64LittleEndian(bytes, AsInt32());
+                return true;
+            case ParquetType.Float when Kind == ValueKind.Float:
+                bytes = new byte[4];
+                BinaryPrimitives.WriteSingleLittleEndian(bytes, AsFloat());
+                return true;
+            case ParquetType.Float when Kind == ValueKind.Double:
+            {
+                float f = (float)AsDouble();
+                if ((double)f != AsDouble()) { bytes = []; return false; }
+                bytes = new byte[4];
+                BinaryPrimitives.WriteSingleLittleEndian(bytes, f);
+                return true;
+            }
+            case ParquetType.Double when Kind == ValueKind.Double:
+                bytes = new byte[8];
+                BinaryPrimitives.WriteDoubleLittleEndian(bytes, AsDouble());
+                return true;
+            case ParquetType.Double when Kind == ValueKind.Float:
+                bytes = new byte[8];
+                BinaryPrimitives.WriteDoubleLittleEndian(bytes, AsFloat());
+                return true;
+            case ParquetType.Boolean when Kind == ValueKind.Boolean:
+                bytes = [(byte)(AsBoolean() ? 1 : 0)];
+                return true;
+            case ParquetType.ByteArray when Kind == ValueKind.Bytes:
+            case ParquetType.FixedLenByteArray when Kind == ValueKind.Bytes:
+                bytes = _bytes ?? [];
+                return true;
+            default:
+                bytes = [];
+                return false;
+        }
+    }
+
     internal static bool TryDecodeStatBound(ReadOnlySpan<byte> raw, ParquetType physicalType, out ParquetValue value)
+        => TryDecodeStatBound(raw, physicalType, isUnsigned: false, out value);
+
+    internal static bool TryDecodeStatBound(ReadOnlySpan<byte> raw, ParquetType physicalType, bool isUnsigned, out ParquetValue value)
     {
         value = default;
         switch (physicalType)
         {
             case ParquetType.Int32 when raw.Length >= 4:
-                value = FromInt32(BinaryPrimitives.ReadInt32LittleEndian(raw));
+                value = isUnsigned
+                    ? FromInt64(BinaryPrimitives.ReadUInt32LittleEndian(raw))
+                    : FromInt32(BinaryPrimitives.ReadInt32LittleEndian(raw));
                 return true;
             case ParquetType.Int64 when raw.Length >= 8:
                 value = FromInt64(BinaryPrimitives.ReadInt64LittleEndian(raw));
@@ -129,6 +199,45 @@ public readonly struct ParquetValue : IComparable<ParquetValue>, IEquatable<Parq
         }
     }
 
+    internal bool IsZeroFloatOrDouble => Kind switch
+    {
+        ValueKind.Float => AsFloat() == 0f,
+        ValueKind.Double => AsDouble() == 0.0,
+        _ => false
+    };
+
+    internal int CompareTo(ParquetValue other, bool isUnsigned)
+    {
+        if (isUnsigned && Kind is ValueKind.Int32 or ValueKind.Int64 && other.Kind is ValueKind.Int32 or ValueKind.Int64)
+        {
+            long aSigned = Kind == ValueKind.Int32 ? AsInt32() : AsInt64();
+            long bSigned = other.Kind == ValueKind.Int32 ? other.AsInt32() : other.AsInt64();
+            // When one side is a negative Int32 literal compared against a UInt64 column, it is strictly smaller.
+            if (Kind == ValueKind.Int32 && aSigned < 0) return -1;
+            if (other.Kind == ValueKind.Int32 && bSigned < 0) return 1;
+            return unchecked((ulong)aSigned).CompareTo(unchecked((ulong)bSigned));
+        }
+        return CompareTo(other);
+    }
+
+    private static int CompareTotalFloat(float a, float b)
+    {
+        if (a == 0f && b == 0f)
+        {
+            return float.IsNegative(a) == float.IsNegative(b) ? 0 : (float.IsNegative(a) ? -1 : 1);
+        }
+        return a.CompareTo(b);
+    }
+
+    private static int CompareTotalDouble(double a, double b)
+    {
+        if (a == 0.0 && b == 0.0)
+        {
+            return double.IsNegative(a) == double.IsNegative(b) ? 0 : (double.IsNegative(a) ? -1 : 1);
+        }
+        return a.CompareTo(b);
+    }
+
     /// <inheritdoc />
     public int CompareTo(ParquetValue other)
     {
@@ -145,7 +254,7 @@ public readonly struct ParquetValue : IComparable<ParquetValue>, IEquatable<Parq
             {
                 double a = Kind == ValueKind.Float ? AsFloat() : AsDouble();
                 double b = other.Kind == ValueKind.Float ? other.AsFloat() : other.AsDouble();
-                return a.CompareTo(b);
+                return CompareTotalDouble(a, b);
             }
             return ((int)Kind).CompareTo((int)other.Kind);
         }
@@ -154,8 +263,8 @@ public readonly struct ParquetValue : IComparable<ParquetValue>, IEquatable<Parq
         {
             ValueKind.Int32 => AsInt32().CompareTo(other.AsInt32()),
             ValueKind.Int64 => AsInt64().CompareTo(other.AsInt64()),
-            ValueKind.Float => AsFloat().CompareTo(other.AsFloat()),
-            ValueKind.Double => AsDouble().CompareTo(other.AsDouble()),
+            ValueKind.Float => CompareTotalFloat(AsFloat(), other.AsFloat()),
+            ValueKind.Double => CompareTotalDouble(AsDouble(), other.AsDouble()),
             ValueKind.Boolean => AsBoolean().CompareTo(other.AsBoolean()),
             ValueKind.Bytes => AsBytes().SequenceCompareTo(other.AsBytes()),
             _ => 0
@@ -200,8 +309,25 @@ public abstract class ParquetPredicate
     /// <summary>Logical disjunction of two predicates.</summary>
     public static ParquetPredicate Or(ParquetPredicate left, ParquetPredicate right) => new LogicalPredicate(left, right, isAnd: false);
 
+    internal virtual bool MayMatchStats(
+        Func<string, (ParquetType Type, bool IsUnsigned, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?> resolver)
+        => MayMatchStats(name =>
+        {
+            var e = resolver(name);
+            return e.HasValue ? (e.Value.Type, e.Value.Stats, e.Value.Bloom) : null;
+        });
+
     internal abstract bool MayMatchStats(
         Func<string, (ParquetType Type, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?> resolver);
+
+    internal virtual bool MayMatchPage(
+        string columnName,
+        ParquetType physicalType,
+        bool isUnsigned,
+        ReadOnlySpan<byte> minBytes,
+        ReadOnlySpan<byte> maxBytes,
+        bool isNullPage)
+        => MayMatchPage(columnName, physicalType, minBytes, maxBytes, isNullPage);
 
     internal abstract bool MayMatchPage(
         string columnName,
@@ -230,14 +356,20 @@ public abstract class ParquetPredicate
         internal override void CollectReferencedColumns(HashSet<string> columns) => columns.Add(_column);
 
         internal override bool MayMatchStats(Func<string, (ParquetType Type, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?> resolver)
+            => MayMatchStats(name =>
+            {
+                var e = resolver(name);
+                return e.HasValue ? (e.Value.Type, false, e.Value.Stats, e.Value.Bloom) : null;
+            });
+
+        internal override bool MayMatchStats(Func<string, (ParquetType Type, bool IsUnsigned, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?> resolver)
         {
             var entry = resolver(_column);
             if (!entry.HasValue) return true;
-            var (pType, stats, bloom) = entry.Value;
+            var (pType, isUnsigned, stats, bloom) = entry.Value;
 
-            if (_op == ComparisonOp.Eq && bloom != null)
+            if (_op == ComparisonOp.Eq && bloom != null && !_value.IsNaN && !_value.IsZeroFloatOrDouble && _value.TryToPlainBytesForType(pType, out byte[] plain))
             {
-                byte[] plain = _value.ToPlainBytes();
                 if (!bloom.MightContain(plain))
                 {
                     return false;
@@ -249,33 +381,39 @@ public abstract class ParquetPredicate
             byte[]? maxRaw = stats.MaxValue ?? stats.Max;
             if (minRaw == null || maxRaw == null) return true;
 
-            return MayMatchBounds(pType, minRaw, maxRaw);
+            return MayMatchBounds(pType, isUnsigned, minRaw, maxRaw);
         }
 
         internal override bool MayMatchPage(string columnName, ParquetType physicalType, ReadOnlySpan<byte> minBytes, ReadOnlySpan<byte> maxBytes, bool isNullPage)
+            => MayMatchPage(columnName, physicalType, isUnsigned: false, minBytes, maxBytes, isNullPage);
+
+        internal override bool MayMatchPage(string columnName, ParquetType physicalType, bool isUnsigned, ReadOnlySpan<byte> minBytes, ReadOnlySpan<byte> maxBytes, bool isNullPage)
         {
             if (!string.Equals(_column, columnName, StringComparison.OrdinalIgnoreCase)) return true;
             if (isNullPage) return false;
             if (minBytes.IsEmpty && maxBytes.IsEmpty) return true;
-            return MayMatchBounds(physicalType, minBytes, maxBytes);
+            return MayMatchBounds(physicalType, isUnsigned, minBytes, maxBytes);
         }
 
-        private bool MayMatchBounds(ParquetType pType, ReadOnlySpan<byte> minRaw, ReadOnlySpan<byte> maxRaw)
+        private bool MayMatchBounds(ParquetType pType, bool isUnsigned, ReadOnlySpan<byte> minRaw, ReadOnlySpan<byte> maxRaw)
         {
-            if (!ParquetValue.TryDecodeStatBound(minRaw, pType, out var minVal) ||
-                !ParquetValue.TryDecodeStatBound(maxRaw, pType, out var maxVal))
+            if (_value.IsNaN) return true;
+            if (!ParquetValue.TryDecodeStatBound(minRaw, pType, isUnsigned, out var minVal) ||
+                !ParquetValue.TryDecodeStatBound(maxRaw, pType, isUnsigned, out var maxVal))
             {
                 return true;
             }
+            if (minVal.IsNaN || maxVal.IsNaN) return true;
 
+            bool useUnsigned64 = isUnsigned && pType == ParquetType.Int64;
             return _op switch
             {
-                ComparisonOp.Eq => _value.CompareTo(minVal) >= 0 && _value.CompareTo(maxVal) <= 0,
-                ComparisonOp.Neq => !(_value.CompareTo(minVal) == 0 && _value.CompareTo(maxVal) == 0),
-                ComparisonOp.Gt => maxVal.CompareTo(_value) > 0,
-                ComparisonOp.Gte => maxVal.CompareTo(_value) >= 0,
-                ComparisonOp.Lt => minVal.CompareTo(_value) < 0,
-                ComparisonOp.Lte => minVal.CompareTo(_value) <= 0,
+                ComparisonOp.Eq => _value.CompareTo(minVal, useUnsigned64) >= 0 && _value.CompareTo(maxVal, useUnsigned64) <= 0,
+                ComparisonOp.Neq => !(_value.CompareTo(minVal, useUnsigned64) == 0 && _value.CompareTo(maxVal, useUnsigned64) == 0),
+                ComparisonOp.Gt => maxVal.CompareTo(_value, useUnsigned64) > 0,
+                ComparisonOp.Gte => maxVal.CompareTo(_value, useUnsigned64) >= 0,
+                ComparisonOp.Lt => minVal.CompareTo(_value, useUnsigned64) < 0,
+                ComparisonOp.Lte => minVal.CompareTo(_value, useUnsigned64) <= 0,
                 _ => true
             };
         }
@@ -295,17 +433,26 @@ public abstract class ParquetPredicate
         internal override void CollectReferencedColumns(HashSet<string> columns) => columns.Add(_column);
 
         internal override bool MayMatchStats(Func<string, (ParquetType Type, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?> resolver)
+            => MayMatchStats(name =>
+            {
+                var e = resolver(name);
+                return e.HasValue ? (e.Value.Type, false, e.Value.Stats, e.Value.Bloom) : null;
+            });
+
+        internal override bool MayMatchStats(Func<string, (ParquetType Type, bool IsUnsigned, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?> resolver)
         {
             var entry = resolver(_column);
             if (!entry.HasValue) return true;
-            var (pType, stats, bloom) = entry.Value;
+            var (pType, isUnsigned, stats, bloom) = entry.Value;
 
             if (_values.Count == 0) return false;
 
+            bool useUnsigned64 = isUnsigned && pType == ParquetType.Int64;
             for (int i = 0; i < _values.Count; i++)
             {
                 var v = _values[i];
-                bool bloomOk = bloom == null || bloom.MightContain(v.ToPlainBytes());
+                if (v.IsNaN) return true;
+                bool bloomOk = bloom == null || v.IsZeroFloatOrDouble || !v.TryToPlainBytesForType(pType, out byte[] plain) || bloom.MightContain(plain);
                 if (!bloomOk) continue;
 
                 if (stats == null) return true;
@@ -313,13 +460,14 @@ public abstract class ParquetPredicate
                 byte[]? maxRaw = stats.MaxValue ?? stats.Max;
                 if (minRaw == null || maxRaw == null) return true;
 
-                if (!ParquetValue.TryDecodeStatBound(minRaw, pType, out var minVal) ||
-                    !ParquetValue.TryDecodeStatBound(maxRaw, pType, out var maxVal))
+                if (!ParquetValue.TryDecodeStatBound(minRaw, pType, isUnsigned, out var minVal) ||
+                    !ParquetValue.TryDecodeStatBound(maxRaw, pType, isUnsigned, out var maxVal))
                 {
                     return true;
                 }
+                if (minVal.IsNaN || maxVal.IsNaN) return true;
 
-                if (v.CompareTo(minVal) >= 0 && v.CompareTo(maxVal) <= 0)
+                if (v.CompareTo(minVal, useUnsigned64) >= 0 && v.CompareTo(maxVal, useUnsigned64) <= 0)
                 {
                     return true;
                 }
@@ -329,19 +477,25 @@ public abstract class ParquetPredicate
         }
 
         internal override bool MayMatchPage(string columnName, ParquetType physicalType, ReadOnlySpan<byte> minBytes, ReadOnlySpan<byte> maxBytes, bool isNullPage)
+            => MayMatchPage(columnName, physicalType, isUnsigned: false, minBytes, maxBytes, isNullPage);
+
+        internal override bool MayMatchPage(string columnName, ParquetType physicalType, bool isUnsigned, ReadOnlySpan<byte> minBytes, ReadOnlySpan<byte> maxBytes, bool isNullPage)
         {
             if (!string.Equals(_column, columnName, StringComparison.OrdinalIgnoreCase)) return true;
             if (isNullPage || _values.Count == 0) return false;
-            if (!ParquetValue.TryDecodeStatBound(minBytes, physicalType, out var minVal) ||
-                !ParquetValue.TryDecodeStatBound(maxBytes, physicalType, out var maxVal))
+            if (!ParquetValue.TryDecodeStatBound(minBytes, physicalType, isUnsigned, out var minVal) ||
+                !ParquetValue.TryDecodeStatBound(maxBytes, physicalType, isUnsigned, out var maxVal))
             {
                 return true;
             }
+            if (minVal.IsNaN || maxVal.IsNaN) return true;
 
+            bool useUnsigned64 = isUnsigned && physicalType == ParquetType.Int64;
             for (int i = 0; i < _values.Count; i++)
             {
                 var v = _values[i];
-                if (v.CompareTo(minVal) >= 0 && v.CompareTo(maxVal) <= 0)
+                if (v.IsNaN) return true;
+                if (v.CompareTo(minVal, useUnsigned64) >= 0 && v.CompareTo(maxVal, useUnsigned64) <= 0)
                 {
                     return true;
                 }
@@ -369,11 +523,25 @@ public abstract class ParquetPredicate
             _right.CollectReferencedColumns(columns);
         }
 
+        internal override bool MayMatchStats(Func<string, (ParquetType Type, bool IsUnsigned, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?> resolver)
+        {
+            return _isAnd
+                ? _left.MayMatchStats(resolver) && _right.MayMatchStats(resolver)
+                : _left.MayMatchStats(resolver) || _right.MayMatchStats(resolver);
+        }
+
         internal override bool MayMatchStats(Func<string, (ParquetType Type, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?> resolver)
         {
             return _isAnd
                 ? _left.MayMatchStats(resolver) && _right.MayMatchStats(resolver)
                 : _left.MayMatchStats(resolver) || _right.MayMatchStats(resolver);
+        }
+
+        internal override bool MayMatchPage(string columnName, ParquetType physicalType, bool isUnsigned, ReadOnlySpan<byte> minBytes, ReadOnlySpan<byte> maxBytes, bool isNullPage)
+        {
+            return _isAnd
+                ? _left.MayMatchPage(columnName, physicalType, isUnsigned, minBytes, maxBytes, isNullPage) && _right.MayMatchPage(columnName, physicalType, isUnsigned, minBytes, maxBytes, isNullPage)
+                : _left.MayMatchPage(columnName, physicalType, isUnsigned, minBytes, maxBytes, isNullPage) || _right.MayMatchPage(columnName, physicalType, isUnsigned, minBytes, maxBytes, isNullPage);
         }
 
         internal override bool MayMatchPage(string columnName, ParquetType physicalType, ReadOnlySpan<byte> minBytes, ReadOnlySpan<byte> maxBytes, bool isNullPage)

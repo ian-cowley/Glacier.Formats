@@ -21,6 +21,9 @@ public static partial class ParquetReader
 {
     private static ReadOnlySpan<byte> Magic => "PAR1"u8;
 
+    /// <summary>Maximum allowed byte length for Parquet footer, page index, or Bloom filter metadata.</summary>
+    internal const int MaxMetadataBytes = 64 * 1024 * 1024;
+
     /// <summary>Reads a Parquet file from <paramref name="filePath"/> into an <see cref="ArrowRecordBatch"/>.</summary>
     public static ArrowRecordBatch ReadFile(string filePath)
         => ReadFile(filePath, options: null);
@@ -79,11 +82,15 @@ public static partial class ParquetReader
             return null;
         }
 
-        byte[] buf = ArrayPool<byte>.Shared.Rent(chunk.ColumnIndexLength.Value);
+        long offset = chunk.ColumnIndexOffset.Value;
+        int length = chunk.ColumnIndexLength.Value;
+        ValidateMetadataSlice(stream, offset, length, "ColumnIndex");
+
+        byte[] buf = ArrayPool<byte>.Shared.Rent(length);
         try
         {
-            stream.Seek(chunk.ColumnIndexOffset.Value, SeekOrigin.Begin);
-            Span<byte> span = buf.AsSpan(0, chunk.ColumnIndexLength.Value);
+            stream.Seek(offset, SeekOrigin.Begin);
+            Span<byte> span = buf.AsSpan(0, length);
             stream.ReadExactly(span);
             return ParquetThriftCodec.ReadColumnIndex(span);
         }
@@ -103,11 +110,15 @@ public static partial class ParquetReader
             return null;
         }
 
-        byte[] buf = ArrayPool<byte>.Shared.Rent(chunk.OffsetIndexLength.Value);
+        long offset = chunk.OffsetIndexOffset.Value;
+        int length = chunk.OffsetIndexLength.Value;
+        ValidateMetadataSlice(stream, offset, length, "OffsetIndex");
+
+        byte[] buf = ArrayPool<byte>.Shared.Rent(length);
         try
         {
-            stream.Seek(chunk.OffsetIndexOffset.Value, SeekOrigin.Begin);
-            Span<byte> span = buf.AsSpan(0, chunk.OffsetIndexLength.Value);
+            stream.Seek(offset, SeekOrigin.Begin);
+            Span<byte> span = buf.AsSpan(0, length);
             stream.ReadExactly(span);
             return ParquetThriftCodec.ReadOffsetIndex(span);
         }
@@ -128,7 +139,13 @@ public static partial class ParquetReader
             return null;
         }
 
-        stream.Seek(meta.BloomFilterOffset.Value, SeekOrigin.Begin);
+        long offset = meta.BloomFilterOffset.Value;
+        if (stream.CanSeek && offset >= stream.Length)
+        {
+            throw new InvalidDataException($"Invalid Parquet BloomFilter offset ({offset}) beyond stream length ({stream.Length}).");
+        }
+
+        stream.Seek(offset, SeekOrigin.Begin);
         var thriftReader = new ThriftCompactReader(stream);
         var header = ParquetThriftCodec.ReadBloomFilterHeader(thriftReader);
         if (header.Algorithm != BloomFilterAlgorithm.SplitBlock ||
@@ -138,6 +155,8 @@ public static partial class ParquetReader
         {
             return null;
         }
+
+        ValidateMetadataSlice(stream, stream.Position, header.NumBytes, "BloomFilter");
 
         byte[] bitset = ArrayPool<byte>.Shared.Rent(header.NumBytes);
         try
@@ -149,6 +168,22 @@ public static partial class ParquetReader
         finally
         {
             ArrayPool<byte>.Shared.Return(bitset);
+        }
+    }
+
+    private static void ValidateMetadataSlice(Stream stream, long offset, int length, string label)
+    {
+        if (length <= 0 || length > MaxMetadataBytes)
+        {
+            throw new InvalidDataException($"Invalid Parquet {label} length ({length}); must be between 1 and {MaxMetadataBytes} bytes.");
+        }
+        if (stream.CanSeek)
+        {
+            long streamLen = stream.Length;
+            if (offset < 0 || offset > streamLen || length > streamLen - offset)
+            {
+                throw new InvalidDataException($"Parquet {label} slice (offset={offset}, length={length}) exceeds stream length ({streamLen}).");
+            }
         }
     }
 
@@ -330,7 +365,7 @@ public static partial class ParquetReader
 
         uint metaLen = BinaryPrimitives.ReadUInt32LittleEndian(footer[..4]);
         long metaOffset = stream.Length - 8 - metaLen;
-        if (metaOffset < 4 || metaLen > (uint)Array.MaxLength)
+        if (metaOffset < 4 || metaLen > (uint)MaxMetadataBytes)
         {
             throw new InvalidDataException("Invalid Parquet metadata length.");
         }

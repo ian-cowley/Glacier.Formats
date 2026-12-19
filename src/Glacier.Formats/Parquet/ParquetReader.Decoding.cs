@@ -22,7 +22,7 @@ public static partial class ParquetReader
         var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         predicate.CollectReferencedColumns(referenced);
 
-        var cache = new Dictionary<string, (ParquetType Type, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?>(StringComparer.OrdinalIgnoreCase);
+        var cache = new Dictionary<string, (ParquetType Type, bool IsUnsigned, ParquetStatistics? Stats, ParquetBloomFilter? Bloom)?>(StringComparer.OrdinalIgnoreCase);
 
         foreach (string colName in referenced)
         {
@@ -41,8 +41,9 @@ public static partial class ParquetReader
                 continue;
             }
 
+            bool isUnsigned = leaf.ArrowField.DataType.Id is ArrowTypeId.UInt8 or ArrowTypeId.UInt16 or ArrowTypeId.UInt32 or ArrowTypeId.UInt64;
             ParquetBloomFilter? bloom = useBloomFilters ? ReadBloomFilter(stream, chunk) : null;
-            cache[colName] = (leaf.PhysicalType, meta.Statistics, bloom);
+            cache[colName] = (leaf.PhysicalType, isUnsigned, meta.Statistics, bloom);
         }
 
         return predicate.MayMatchStats(name => cache.TryGetValue(name, out var val) ? val : null);
@@ -94,13 +95,14 @@ public static partial class ParquetReader
                 return default;
             }
 
+            bool isUnsigned = leaf.ArrowField.DataType.Id is ArrowTypeId.UInt8 or ArrowTypeId.UInt16 or ArrowTypeId.UInt32 or ArrowTypeId.UInt64;
             for (int p = 0; p < pageCount; p++)
             {
                 if (!pageMatches![p]) continue;
                 bool isNullPage = colIdx.NullPages[p];
                 ReadOnlySpan<byte> minBytes = p < colIdx.MinValues.Count ? colIdx.MinValues[p] : ReadOnlySpan<byte>.Empty;
                 ReadOnlySpan<byte> maxBytes = p < colIdx.MaxValues.Count ? colIdx.MaxValues[p] : ReadOnlySpan<byte>.Empty;
-                if (!predicate.MayMatchPage(colName, leaf.PhysicalType, minBytes, maxBytes, isNullPage))
+                if (!predicate.MayMatchPage(colName, leaf.PhysicalType, isUnsigned, minBytes, maxBytes, isNullPage))
                 {
                     pageMatches[p] = false;
                 }

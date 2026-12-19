@@ -82,3 +82,7 @@ IReadOnlyList<ArrowRecordBatch> decoded = ApacheArrowIpcReader.ReadBytes(arrowFi
 ```powershell
 dotnet run --project samples/Glacier.Formats.Demo/Glacier.Formats.Demo.csproj -c Release -p:NuGetAudit=false
 ```
+
+## Next Steps
+
+- Continue to [Tutorial 02: Glacier.Formats v2.0.0 Deep Dive](02_v2_deep_dive.md) for Parquet v2 page/Bloom pruning, `ARROW1` vs `GARR` IPC, and FastLanes SIMD unpacking.

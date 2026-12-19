@@ -321,6 +321,9 @@ internal static class ArrowFlatBuffers
         return new ParsedMessage { HeaderType = headerType, HeaderTableOffset = headerTable, BodyLength = bodyLen };
     }
 
+    private const int MaxNestingDepth = 64;
+    private const int MaxVectorLength = 1_000_000;
+
     public static (ArrowSchema Schema, List<ParsedFieldMeta> FieldMetas) ParseSchema(ReadOnlySpan<byte> buf, int schemaTableOffset)
     {
         var r = new FlatBufferReader(buf);
@@ -332,18 +335,32 @@ internal static class ArrowFlatBuffers
 
         int vecStart = r.Indirect(fieldsVecPos);
         int count = r.GetVectorLength(vecStart);
+        ValidateVectorBounds(count, vecStart, 4, r.Span.Length, "Schema.fields");
         var fields = new List<ArrowField>(count);
         var metas = new List<ParsedFieldMeta>(count);
 
         for (int i = 0; i < count; i++)
         {
             int elemTable = r.GetVectorTableElement(vecStart, i);
-            var meta = ParseField(r, elemTable);
+            var meta = ParseField(r, elemTable, 0);
             metas.Add(meta);
             fields.Add(meta.Field);
         }
 
         return (new ArrowSchema(fields), metas);
+    }
+
+    private static void ValidateVectorBounds(int count, int vecStart, int elemSize, int spanLen, string label)
+    {
+        if (count < 0 || count > MaxVectorLength)
+        {
+            throw new InvalidDataException($"Invalid FlatBuffer vector length ({count}) for {label}.");
+        }
+        long byteEnd = (long)vecStart + 4L + (long)count * elemSize;
+        if (vecStart < 0 || byteEnd > spanLen)
+        {
+            throw new InvalidDataException($"FlatBuffer vector '{label}' exceeds buffer bounds.");
+        }
     }
 
     public static ParsedFooter ParseFooter(ReadOnlySpan<byte> buf)
@@ -373,6 +390,7 @@ internal static class ArrowFlatBuffers
         if (slotPos == 0) return [];
         int vecStart = r.Indirect(slotPos);
         int count = r.GetVectorLength(vecStart);
+        ValidateVectorBounds(count, vecStart, 24, r.Span.Length, "Footer.blocks");
         var list = new List<BlockInfo>(count);
         int dataStart = vecStart + 4;
         for (int i = 0; i < count; i++)
@@ -386,8 +404,12 @@ internal static class ArrowFlatBuffers
         return list;
     }
 
-    private static ParsedFieldMeta ParseField(FlatBufferReader r, int fieldTable)
+    private static ParsedFieldMeta ParseField(FlatBufferReader r, int fieldTable, int depth)
     {
+        if (depth > MaxNestingDepth)
+        {
+            throw new InvalidDataException($"Arrow schema nesting depth exceeds maximum ({MaxNestingDepth}).");
+        }
         string name = r.GetFieldString(fieldTable, 0) ?? string.Empty;
         bool nullable = r.GetFieldByte(fieldTable, 1, 1) != 0;
         byte typeKind = r.GetFieldByte(fieldTable, 2, 0);
@@ -428,9 +450,10 @@ internal static class ArrowFlatBuffers
         {
             int vec = r.Indirect(childrenSlot);
             int childCount = r.GetVectorLength(vec);
+            ValidateVectorBounds(childCount, vec, 4, r.Span.Length, "Field.children");
             for (int c = 0; c < childCount; c++)
             {
-                var cm = ParseField(r, r.GetVectorTableElement(vec, c));
+                var cm = ParseField(r, r.GetVectorTableElement(vec, c), depth + 1);
                 childMetas.Add(cm);
                 childFields.Add(cm.Field);
             }
@@ -551,7 +574,7 @@ internal static class ArrowFlatBuffers
         var columns = new ArrowColumn[fieldMetas.Count];
         for (int i = 0; i < fieldMetas.Count; i++)
         {
-            columns[i] = BuildColumn(fieldMetas[i], nodes, buffers, body, codec, dictionaries, ref nodeCursor, ref bufCursor);
+            columns[i] = BuildColumn(fieldMetas[i], nodes, buffers, body, codec, dictionaries, ref nodeCursor, ref bufCursor, 0);
         }
 
         return new ArrowRecordBatch(schema, rowCount, columns);
@@ -566,11 +589,16 @@ internal static class ArrowFlatBuffers
     {
         var r = new FlatBufferReader(metaBuf);
         long id = r.GetFieldInt64(dictBatchTableOffset, 0, 0);
+        bool isDelta = r.GetFieldByte(dictBatchTableOffset, 2, 0) != 0;
+        if (isDelta)
+        {
+            throw new NotSupportedException("Apache Arrow delta DictionaryBatch (isDelta=true) is not supported.");
+        }
         int dataSlot = r.GetFieldOffset(dictBatchTableOffset, 1);
         if (dataSlot == 0) throw new InvalidDataException("DictionaryBatch missing data RecordBatch.");
         int rbTable = r.Indirect(dataSlot);
 
-        ParsedFieldMeta? targetMeta = FindDictionaryFieldMeta(fieldMetas, id);
+        ParsedFieldMeta? targetMeta = FindDictionaryFieldMeta(fieldMetas, id, 0);
         if (targetMeta == null) return;
 
         var dictValueMeta = new ParsedFieldMeta
@@ -583,14 +611,18 @@ internal static class ArrowFlatBuffers
         dictionaries[id] = batch.Column(0);
     }
 
-    private static ParsedFieldMeta? FindDictionaryFieldMeta(List<ParsedFieldMeta> metas, long id)
+    private static ParsedFieldMeta? FindDictionaryFieldMeta(List<ParsedFieldMeta> metas, long id, int depth)
     {
+        if (depth > MaxNestingDepth)
+        {
+            throw new InvalidDataException($"Arrow dictionary field nesting depth exceeds maximum ({MaxNestingDepth}).");
+        }
         for (int i = 0; i < metas.Count; i++)
         {
             if (metas[i].DictionaryId == id) return metas[i];
             if (metas[i].Children.Count > 0)
             {
-                var found = FindDictionaryFieldMeta(metas[i].Children, id);
+                var found = FindDictionaryFieldMeta(metas[i].Children, id, depth + 1);
                 if (found != null) return found;
             }
         }
@@ -605,14 +637,31 @@ internal static class ArrowFlatBuffers
         ArrowIpcCompressionCodec codec,
         Dictionary<long, ArrowColumn> dictionaries,
         ref int nodeCursor,
-        ref int bufCursor)
+        ref int bufCursor,
+        int depth)
     {
+        if (depth > MaxNestingDepth)
+        {
+            throw new InvalidDataException($"Arrow column nesting depth exceeds maximum ({MaxNestingDepth}).");
+        }
+        if (nodeCursor >= nodes.Count)
+        {
+            throw new InvalidDataException("Arrow RecordBatch missing FieldNode entry.");
+        }
         ArrowFieldNode node = nodes[nodeCursor++];
-        int len = checked((int)node.Length);
-        int nullCount = checked((int)node.NullCount);
+        if (node.Length < 0 || node.NullCount < 0 || node.NullCount > node.Length || node.Length > int.MaxValue || node.NullCount > int.MaxValue)
+        {
+            throw new InvalidDataException($"Invalid Arrow FieldNode length ({node.Length}) or nullCount ({node.NullCount}).");
+        }
+        int len = (int)node.Length;
+        int nullCount = (int)node.NullCount;
 
         if (meta.DictionaryId.HasValue)
         {
+            if (bufCursor + 2 > buffers.Count)
+            {
+                throw new InvalidDataException("Arrow RecordBatch missing dictionary column buffers.");
+            }
             // Dictionary-encoded column: validity bitmap + index buffer
             ReadOnlyMemory<byte> nullBmp = ReadBodyBuffer(buffers[bufCursor++], body, codec);
             ReadOnlyMemory<byte> idxBuf = ReadBodyBuffer(buffers[bufCursor++], body, codec);
@@ -628,6 +677,10 @@ internal static class ArrowFlatBuffers
             return new ArrowColumn(meta.Field, len, nullCount, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty);
         }
 
+        if (bufCursor >= buffers.Count)
+        {
+            throw new InvalidDataException("Arrow RecordBatch missing validity buffer entry.");
+        }
         ReadOnlyMemory<byte> validity = ReadBodyBuffer(buffers[bufCursor++], body, codec);
         if (nullCount == 0) validity = ReadOnlyMemory<byte>.Empty;
 
@@ -636,29 +689,41 @@ internal static class ArrowFlatBuffers
             var children = new ArrowColumn[meta.Children.Count];
             for (int c = 0; c < meta.Children.Count; c++)
             {
-                children[c] = BuildColumn(meta.Children[c], nodes, buffers, body, codec, dictionaries, ref nodeCursor, ref bufCursor);
+                children[c] = BuildColumn(meta.Children[c], nodes, buffers, body, codec, dictionaries, ref nodeCursor, ref bufCursor, depth + 1);
             }
             return new ArrowColumn(meta.Field, len, nullCount, validity, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty, children);
         }
 
         if (meta.Field.DataType.Id is ArrowTypeId.List or ArrowTypeId.Map)
         {
+            if (bufCursor >= buffers.Count)
+            {
+                throw new InvalidDataException("Arrow RecordBatch missing list/map offsets buffer entry.");
+            }
             ReadOnlyMemory<byte> listOffsets = ReadBodyBuffer(buffers[bufCursor++], body, codec);
             var children = new ArrowColumn[meta.Children.Count];
             for (int c = 0; c < meta.Children.Count; c++)
             {
-                children[c] = BuildColumn(meta.Children[c], nodes, buffers, body, codec, dictionaries, ref nodeCursor, ref bufCursor);
+                children[c] = BuildColumn(meta.Children[c], nodes, buffers, body, codec, dictionaries, ref nodeCursor, ref bufCursor, depth + 1);
             }
             return new ArrowColumn(meta.Field, len, nullCount, validity, listOffsets, ReadOnlyMemory<byte>.Empty, children);
         }
 
         if (meta.Field.DataType.Id is ArrowTypeId.Utf8 or ArrowTypeId.Binary or ArrowTypeId.LargeUtf8 or ArrowTypeId.LargeBinary)
         {
+            if (bufCursor + 2 > buffers.Count)
+            {
+                throw new InvalidDataException("Arrow RecordBatch missing variable-width column buffers.");
+            }
             ReadOnlyMemory<byte> offsets = ReadBodyBuffer(buffers[bufCursor++], body, codec);
             ReadOnlyMemory<byte> data = ReadBodyBuffer(buffers[bufCursor++], body, codec);
             return new ArrowColumn(meta.Field, len, nullCount, validity, offsets, data);
         }
 
+        if (bufCursor >= buffers.Count)
+        {
+            throw new InvalidDataException("Arrow RecordBatch missing fixed-width data buffer entry.");
+        }
         ReadOnlyMemory<byte> fixedData = ReadBodyBuffer(buffers[bufCursor++], body, codec);
         return new ArrowColumn(meta.Field, len, nullCount, validity, ReadOnlyMemory<byte>.Empty, fixedData);
     }
@@ -672,8 +737,38 @@ internal static class ArrowFlatBuffers
         ReadOnlyMemory<byte> idxBuf,
         ArrowColumn dictCol)
     {
+        if (nullCount > 0 && !nullBmp.IsEmpty && nullBmp.Length < (length + 7) >> 3)
+        {
+            throw new InvalidDataException("Arrow dictionary validity bitmap is truncated.");
+        }
+
+        int idxWidth = indexType switch
+        {
+            ArrowTypeId.Int8 or ArrowTypeId.UInt8 => 1,
+            ArrowTypeId.Int16 or ArrowTypeId.UInt16 => 2,
+            ArrowTypeId.Int64 or ArrowTypeId.UInt64 => 8,
+            _ => 4
+        };
+        if (idxBuf.Length < (long)length * idxWidth)
+        {
+            throw new InvalidDataException("Arrow dictionary index buffer is truncated.");
+        }
+
+        if (field.DataType.Id is ArrowTypeId.LargeUtf8 or ArrowTypeId.LargeBinary or ArrowTypeId.Boolean or ArrowTypeId.Struct or ArrowTypeId.List or ArrowTypeId.Map or ArrowTypeId.Null)
+        {
+            throw new NotSupportedException($"Dictionary-encoded Arrow column type '{field.DataType.Id}' is not supported.");
+        }
+
         if (field.DataType.Id is ArrowTypeId.Utf8 or ArrowTypeId.Binary)
         {
+            if (dictCol.Field.DataType.Id is not (ArrowTypeId.Utf8 or ArrowTypeId.Binary))
+            {
+                throw new InvalidDataException($"Dictionary value type '{dictCol.Field.DataType.Id}' does not match field type '{field.DataType.Id}'.");
+            }
+            if (length >= int.MaxValue)
+            {
+                throw new InvalidDataException($"Arrow dictionary column length ({length}) exceeds supported maximum.");
+            }
             int[] offsets = GC.AllocateUninitializedArray<int>(length + 1);
             using var writer = new Glacier.Formats.Parquet.PooledBufferWriter(Math.Max(length * 8, 64));
             for (int i = 0; i < length; i++)
@@ -684,6 +779,10 @@ internal static class ArrowFlatBuffers
                     continue;
                 }
                 int dictIdx = ReadDictIndex(idxBuf.Span, indexType, i);
+                if (dictIdx < 0 || dictIdx >= dictCol.Length)
+                {
+                    throw new InvalidDataException($"Arrow dictionary index {dictIdx} out of range [0, {dictCol.Length}).");
+                }
                 var bytes = dictCol.GetBytes(dictIdx);
                 if (!bytes.IsEmpty)
                 {
@@ -700,33 +799,70 @@ internal static class ArrowFlatBuffers
 
         int width = field.EffectiveByteWidth;
         if (width <= 0) width = 4;
-        byte[] data = new byte[checked(length * width)];
+        long totalBytes = (long)length * width;
+        if (totalBytes > Array.MaxLength)
+        {
+            throw new InvalidDataException($"Arrow dictionary column byte size ({totalBytes}) exceeds maximum array length.");
+        }
+        byte[] data = new byte[(int)totalBytes];
         for (int i = 0; i < length; i++)
         {
             if (nullCount > 0 && !nullBmp.IsEmpty && (nullBmp.Span[i >> 3] & (1 << (i & 7))) == 0) continue;
             int dictIdx = ReadDictIndex(idxBuf.Span, indexType, i);
-            dictCol.DataBuffer.Span.Slice(dictIdx * width, width).CopyTo(data.AsSpan(i * width, width));
+            if (dictIdx < 0 || dictIdx >= dictCol.Length)
+            {
+                throw new InvalidDataException($"Arrow dictionary index {dictIdx} out of range [0, {dictCol.Length}).");
+            }
+            long srcOff = (long)dictIdx * width;
+            if (srcOff + width > dictCol.DataBuffer.Length)
+            {
+                throw new InvalidDataException($"Arrow dictionary value buffer truncated at index {dictIdx}.");
+            }
+            dictCol.DataBuffer.Span.Slice((int)srcOff, width).CopyTo(data.AsSpan(i * width, width));
         }
         return new ArrowColumn(field, length, nullCount, nullCount > 0 ? nullBmp : ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty, data);
     }
 
-    private static int ReadDictIndex(ReadOnlySpan<byte> idxBuf, ArrowTypeId indexType, int row) => indexType switch
+    private static int ReadDictIndex(ReadOnlySpan<byte> idxBuf, ArrowTypeId indexType, int row)
     {
-        ArrowTypeId.Int8 => unchecked((sbyte)idxBuf[row]),
-        ArrowTypeId.UInt8 => idxBuf[row],
-        ArrowTypeId.Int16 => BinaryPrimitives.ReadInt16LittleEndian(idxBuf.Slice(row * 2, 2)),
-        ArrowTypeId.UInt16 => BinaryPrimitives.ReadUInt16LittleEndian(idxBuf.Slice(row * 2, 2)),
-        ArrowTypeId.Int64 => checked((int)BinaryPrimitives.ReadInt64LittleEndian(idxBuf.Slice(row * 8, 8))),
-        ArrowTypeId.UInt64 => checked((int)BinaryPrimitives.ReadUInt64LittleEndian(idxBuf.Slice(row * 8, 8))),
-        ArrowTypeId.UInt32 => checked((int)BinaryPrimitives.ReadUInt32LittleEndian(idxBuf.Slice(row * 4, 4))),
-        _ => BinaryPrimitives.ReadInt32LittleEndian(idxBuf.Slice(row * 4, 4))
-    };
+        switch (indexType)
+        {
+            case ArrowTypeId.Int8: return unchecked((sbyte)idxBuf[row]);
+            case ArrowTypeId.UInt8: return idxBuf[row];
+            case ArrowTypeId.Int16: return BinaryPrimitives.ReadInt16LittleEndian(idxBuf.Slice(row * 2, 2));
+            case ArrowTypeId.UInt16: return BinaryPrimitives.ReadUInt16LittleEndian(idxBuf.Slice(row * 2, 2));
+            case ArrowTypeId.Int64:
+            {
+                long v = BinaryPrimitives.ReadInt64LittleEndian(idxBuf.Slice(row * 8, 8));
+                if (v < 0 || v > int.MaxValue) throw new InvalidDataException($"Arrow dictionary index {v} out of Int32 range.");
+                return (int)v;
+            }
+            case ArrowTypeId.UInt64:
+            {
+                ulong v = BinaryPrimitives.ReadUInt64LittleEndian(idxBuf.Slice(row * 8, 8));
+                if (v > int.MaxValue) throw new InvalidDataException($"Arrow dictionary index {v} out of Int32 range.");
+                return (int)v;
+            }
+            case ArrowTypeId.UInt32:
+            {
+                uint v = BinaryPrimitives.ReadUInt32LittleEndian(idxBuf.Slice(row * 4, 4));
+                if (v > int.MaxValue) throw new InvalidDataException($"Arrow dictionary index {v} out of Int32 range.");
+                return (int)v;
+            }
+            default:
+                return BinaryPrimitives.ReadInt32LittleEndian(idxBuf.Slice(row * 4, 4));
+        }
+    }
 
     private static ReadOnlyMemory<byte> ReadBodyBuffer(ArrowBuffer bufDesc, byte[] body, ArrowIpcCompressionCodec codec)
     {
-        if (bufDesc.Length <= 0) return ReadOnlyMemory<byte>.Empty;
-        int off = checked((int)bufDesc.Offset);
-        int len = checked((int)bufDesc.Length);
+        if (bufDesc.Length == 0) return ReadOnlyMemory<byte>.Empty;
+        if (bufDesc.Length < 0 || bufDesc.Offset < 0 || bufDesc.Offset > body.Length || bufDesc.Length > body.Length - bufDesc.Offset)
+        {
+            throw new InvalidDataException($"Arrow buffer slice (offset={bufDesc.Offset}, length={bufDesc.Length}) exceeds message body length ({body.Length}).");
+        }
+        int off = (int)bufDesc.Offset;
+        int len = (int)bufDesc.Length;
         ReadOnlyMemory<byte> slice = body.AsMemory(off, len);
         return codec == ArrowIpcCompressionCodec.None
             ? slice
@@ -739,6 +875,7 @@ internal static class ArrowFlatBuffers
         if (slotPos == 0) return [];
         int vecStart = r.Indirect(slotPos);
         int count = r.GetVectorLength(vecStart);
+        ValidateVectorBounds(count, vecStart, 16, r.Span.Length, "RecordBatch.nodes");
         var list = new List<ArrowFieldNode>(count);
         int dataStart = vecStart + 4;
         for (int i = 0; i < count; i++)
@@ -757,6 +894,7 @@ internal static class ArrowFlatBuffers
         if (slotPos == 0) return [];
         int vecStart = r.Indirect(slotPos);
         int count = r.GetVectorLength(vecStart);
+        ValidateVectorBounds(count, vecStart, 16, r.Span.Length, "RecordBatch.buffers");
         var list = new List<ArrowBuffer>(count);
         int dataStart = vecStart + 4;
         for (int i = 0; i < count; i++)
@@ -964,45 +1102,84 @@ internal static class ArrowFlatBuffers
             return root;
         }
 
+        private void EnsureRange(int offset, int count, string label)
+        {
+            if (offset < 0 || count < 0 || offset > Span.Length || count > Span.Length - offset)
+            {
+                throw new InvalidDataException($"FlatBuffer {label} out of bounds (offset={offset}, count={count}, length={Span.Length}).");
+            }
+        }
+
         public int Indirect(int offsetPos)
         {
+            EnsureRange(offsetPos, 4, "indirect offset");
             int rel = BinaryPrimitives.ReadInt32LittleEndian(Span.Slice(offsetPos, 4));
-            return offsetPos + rel;
+            long target = (long)offsetPos + rel;
+            if (rel <= 0 || target < 0 || target >= Span.Length)
+            {
+                throw new InvalidDataException($"Invalid FlatBuffer indirect offset ({rel} at {offsetPos}).");
+            }
+            return (int)target;
         }
 
         public int GetFieldOffset(int tablePos, int slot)
         {
+            if (slot < 0) throw new InvalidDataException($"Negative FlatBuffer slot {slot}.");
+            EnsureRange(tablePos, 4, "table header");
             int vtableSoffset = BinaryPrimitives.ReadInt32LittleEndian(Span.Slice(tablePos, 4));
-            int vtablePos = tablePos - vtableSoffset;
+            long vtablePos64 = (long)tablePos - vtableSoffset;
+            if (vtablePos64 < 0 || vtablePos64 > Span.Length - 4)
+            {
+                throw new InvalidDataException($"Invalid FlatBuffer vtable offset (tablePos={tablePos}, soffset={vtableSoffset}).");
+            }
+            int vtablePos = (int)vtablePos64;
             ushort vtableLen = BinaryPrimitives.ReadUInt16LittleEndian(Span.Slice(vtablePos, 2));
+            if (vtableLen < 4 || vtablePos > Span.Length - vtableLen)
+            {
+                throw new InvalidDataException($"Invalid FlatBuffer vtable length ({vtableLen} at {vtablePos}).");
+            }
             int entryPos = 4 + slot * 2;
-            if (entryPos >= vtableLen) return 0;
+            if (entryPos + 2 > vtableLen) return 0;
             ushort fieldRel = BinaryPrimitives.ReadUInt16LittleEndian(Span.Slice(vtablePos + entryPos, 2));
-            return fieldRel == 0 ? 0 : tablePos + fieldRel;
+            if (fieldRel == 0) return 0;
+            long fieldPos = (long)tablePos + fieldRel;
+            if (fieldPos >= Span.Length)
+            {
+                throw new InvalidDataException($"FlatBuffer field offset ({fieldPos}) exceeds buffer length ({Span.Length}).");
+            }
+            return (int)fieldPos;
         }
 
         public byte GetFieldByte(int tablePos, int slot, byte defaultVal)
         {
             int off = GetFieldOffset(tablePos, slot);
-            return off == 0 ? defaultVal : Span[off];
+            if (off == 0) return defaultVal;
+            EnsureRange(off, 1, "byte field");
+            return Span[off];
         }
 
         public short GetFieldInt16(int tablePos, int slot, short defaultVal)
         {
             int off = GetFieldOffset(tablePos, slot);
-            return off == 0 ? defaultVal : BinaryPrimitives.ReadInt16LittleEndian(Span.Slice(off, 2));
+            if (off == 0) return defaultVal;
+            EnsureRange(off, 2, "int16 field");
+            return BinaryPrimitives.ReadInt16LittleEndian(Span.Slice(off, 2));
         }
 
         public int GetFieldInt32(int tablePos, int slot, int defaultVal)
         {
             int off = GetFieldOffset(tablePos, slot);
-            return off == 0 ? defaultVal : BinaryPrimitives.ReadInt32LittleEndian(Span.Slice(off, 4));
+            if (off == 0) return defaultVal;
+            EnsureRange(off, 4, "int32 field");
+            return BinaryPrimitives.ReadInt32LittleEndian(Span.Slice(off, 4));
         }
 
         public long GetFieldInt64(int tablePos, int slot, long defaultVal)
         {
             int off = GetFieldOffset(tablePos, slot);
-            return off == 0 ? defaultVal : BinaryPrimitives.ReadInt64LittleEndian(Span.Slice(off, 8));
+            if (off == 0) return defaultVal;
+            EnsureRange(off, 8, "int64 field");
+            return BinaryPrimitives.ReadInt64LittleEndian(Span.Slice(off, 8));
         }
 
         public string? GetFieldString(int tablePos, int slot)
@@ -1010,16 +1187,32 @@ internal static class ArrowFlatBuffers
             int off = GetFieldOffset(tablePos, slot);
             if (off == 0) return null;
             int strPos = Indirect(off);
+            EnsureRange(strPos, 4, "string length");
             int len = BinaryPrimitives.ReadInt32LittleEndian(Span.Slice(strPos, 4));
+            if (len < 0) throw new InvalidDataException($"Negative FlatBuffer string length ({len}).");
+            EnsureRange(strPos + 4, len, "string data");
             return len == 0 ? string.Empty : Encoding.UTF8.GetString(Span.Slice(strPos + 4, len));
         }
 
-        public int GetVectorLength(int vecStart) => BinaryPrimitives.ReadInt32LittleEndian(Span.Slice(vecStart, 4));
+        public int GetVectorLength(int vecStart)
+        {
+            EnsureRange(vecStart, 4, "vector length");
+            int len = BinaryPrimitives.ReadInt32LittleEndian(Span.Slice(vecStart, 4));
+            if (len < 0 || len > MaxVectorLength)
+            {
+                throw new InvalidDataException($"Invalid FlatBuffer vector length ({len}).");
+            }
+            return len;
+        }
 
         public int GetVectorTableElement(int vecStart, int index)
         {
-            int elemOffPos = vecStart + 4 + index * 4;
-            return Indirect(elemOffPos);
+            long elemOffPos = (long)vecStart + 4L + (long)index * 4L;
+            if (index < 0 || elemOffPos > Span.Length - 4)
+            {
+                throw new InvalidDataException($"FlatBuffer vector element index {index} out of bounds.");
+            }
+            return Indirect((int)elemOffPos);
         }
     }
 }
