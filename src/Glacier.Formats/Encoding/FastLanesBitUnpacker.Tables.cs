@@ -30,6 +30,38 @@ public sealed partial class FastLanesBitUnpacker
         internal readonly Vector256<uint> UpperFromHighMask;
         /// <summary>AVX2 mask selecting high 256-bit source for lanes 8..15 straddling dwords.</summary>
         internal readonly Vector256<uint> UpperNextFromHighMask;
+        /// <summary>Portable 16-lane source dword indices for scalable SVE gather.</summary>
+        internal readonly uint[] DwordIndicesArray;
+        /// <summary>Portable 16-lane right shifts for scalable SVE.</summary>
+        internal readonly uint[] ShiftAmountsArray;
+        /// <summary>Portable 16-lane next dword indices for scalable SVE gather.</summary>
+        internal readonly uint[] DwordIndicesNextArray;
+        /// <summary>Portable 16-lane left shifts for scalable SVE straddle reconstruction.</summary>
+        internal readonly uint[] ShiftLeftAmountsArray;
+        /// <summary>Portable 16-lane straddle masks for scalable SVE.</summary>
+        internal readonly uint[] StraddleMaskArray;
+        /// <summary>ARM64 64-byte TBL permutation masks for lanes 0..3, 4..7, 8..11, 12..15.</summary>
+        internal readonly Vector128<byte> BytePerm0;
+        internal readonly Vector128<byte> BytePerm1;
+        internal readonly Vector128<byte> BytePerm2;
+        internal readonly Vector128<byte> BytePerm3;
+        /// <summary>ARM64 64-byte TBL 5th-byte straddle permutation masks for lanes 0..3, 4..7, 8..11, 12..15.</summary>
+        internal readonly Vector128<byte> StraddleBytePerm0;
+        internal readonly Vector128<byte> StraddleBytePerm1;
+        internal readonly Vector128<byte> StraddleBytePerm2;
+        internal readonly Vector128<byte> StraddleBytePerm3;
+        /// <summary>ARM64 negative logical right-shift amounts (<c>-bitInByte</c>) for USHL.</summary>
+        internal readonly Vector128<int> NegShift0;
+        internal readonly Vector128<int> NegShift1;
+        internal readonly Vector128<int> NegShift2;
+        internal readonly Vector128<int> NegShift3;
+        /// <summary>ARM64 positive left-shift amounts (<c>32 - bitInByte</c>) for 5th-byte straddles.</summary>
+        internal readonly Vector128<int> StraddleShiftLeft0;
+        internal readonly Vector128<int> StraddleShiftLeft1;
+        internal readonly Vector128<int> StraddleShiftLeft2;
+        internal readonly Vector128<int> StraddleShiftLeft3;
+        /// <summary>Indicates whether any lane spans a 5th byte in the byte-TBL path.</summary>
+        internal readonly bool HasByteStraddles;
         /// <summary>Indicates whether any lane crosses a 32-bit word boundary.</summary>
         public readonly bool HasStraddles;
 
@@ -40,11 +72,11 @@ public sealed partial class FastLanesBitUnpacker
         public BitWidthTable32(int bitWidth)
         {
             uint mask = bitWidth == 32 ? uint.MaxValue : ((1u << bitWidth) - 1u);
-            Span<uint> dwords = stackalloc uint[16];
-            Span<uint> shifts = stackalloc uint[16];
-            Span<uint> dwordsNext = stackalloc uint[16];
-            Span<uint> shiftsLeft = stackalloc uint[16];
-            Span<uint> straddleMasks = stackalloc uint[16];
+            var dwords = new uint[16];
+            var shifts = new uint[16];
+            var dwordsNext = new uint[16];
+            var shiftsLeft = new uint[16];
+            var straddleMasks = new uint[16];
             bool hasStraddles = false;
 
             for (int i = 0; i < 16; i++)
@@ -72,11 +104,17 @@ public sealed partial class FastLanesBitUnpacker
                 }
             }
 
-            DwordIndices = Vector512.Create(dwords);
-            ShiftAmounts = Vector512.Create(shifts);
-            DwordIndicesNext = Vector512.Create(dwordsNext);
-            ShiftLeftAmounts = Vector512.Create(shiftsLeft);
-            StraddleMask = Vector512.Create(straddleMasks);
+            DwordIndicesArray = dwords;
+            ShiftAmountsArray = shifts;
+            DwordIndicesNextArray = dwordsNext;
+            ShiftLeftAmountsArray = shiftsLeft;
+            StraddleMaskArray = straddleMasks;
+
+            DwordIndices = Vector512.Create((ReadOnlySpan<uint>)dwords);
+            ShiftAmounts = Vector512.Create((ReadOnlySpan<uint>)shifts);
+            DwordIndicesNext = Vector512.Create((ReadOnlySpan<uint>)dwordsNext);
+            ShiftLeftAmounts = Vector512.Create((ReadOnlySpan<uint>)shiftsLeft);
+            StraddleMask = Vector512.Create((ReadOnlySpan<uint>)straddleMasks);
             ValueMask = Vector512.Create(mask);
             HasStraddles = hasStraddles;
 
@@ -97,6 +135,58 @@ public sealed partial class FastLanesBitUnpacker
             UpperDwordIndicesNextMod8 = Vector256.Create(upIdxNext);
             UpperFromHighMask = Vector256.Create(upHigh);
             UpperNextFromHighMask = Vector256.Create(upNextHigh);
+
+            Span<byte> bp = stackalloc byte[64];
+            Span<byte> sp = stackalloc byte[64];
+            Span<int> ns = stackalloc int[16];
+            Span<int> sl = stackalloc int[16];
+            bp.Fill(0xFF);
+            sp.Fill(0xFF);
+            bool hasByteStraddles = false;
+
+            for (int i = 0; i < 16; i++)
+            {
+                int startBit = i * bitWidth;
+                int byteStart = startBit >> 3;
+                int bitInByte = startBit & 7;
+
+                for (int b = 0; b < 4; b++)
+                {
+                    int srcIdx = byteStart + b;
+                    bp[i * 4 + b] = srcIdx < 64 ? (byte)srcIdx : (byte)0xFF;
+                }
+                ns[i] = -bitInByte;
+
+                if (bitInByte + bitWidth > 32)
+                {
+                    hasByteStraddles = true;
+                    int fifth = byteStart + 4;
+                    sp[i * 4] = fifth < 64 ? (byte)fifth : (byte)0xFF;
+                    sl[i] = 32 - bitInByte;
+                }
+                else
+                {
+                    sl[i] = 0;
+                }
+            }
+
+            HasByteStraddles = hasByteStraddles;
+            BytePerm0 = Vector128.Create((ReadOnlySpan<byte>)bp.Slice(0, 16));
+            BytePerm1 = Vector128.Create((ReadOnlySpan<byte>)bp.Slice(16, 16));
+            BytePerm2 = Vector128.Create((ReadOnlySpan<byte>)bp.Slice(32, 16));
+            BytePerm3 = Vector128.Create((ReadOnlySpan<byte>)bp.Slice(48, 16));
+            StraddleBytePerm0 = Vector128.Create((ReadOnlySpan<byte>)sp.Slice(0, 16));
+            StraddleBytePerm1 = Vector128.Create((ReadOnlySpan<byte>)sp.Slice(16, 16));
+            StraddleBytePerm2 = Vector128.Create((ReadOnlySpan<byte>)sp.Slice(32, 16));
+            StraddleBytePerm3 = Vector128.Create((ReadOnlySpan<byte>)sp.Slice(48, 16));
+            NegShift0 = Vector128.Create((ReadOnlySpan<int>)ns.Slice(0, 4));
+            NegShift1 = Vector128.Create((ReadOnlySpan<int>)ns.Slice(4, 4));
+            NegShift2 = Vector128.Create((ReadOnlySpan<int>)ns.Slice(8, 4));
+            NegShift3 = Vector128.Create((ReadOnlySpan<int>)ns.Slice(12, 4));
+            StraddleShiftLeft0 = Vector128.Create((ReadOnlySpan<int>)sl.Slice(0, 4));
+            StraddleShiftLeft1 = Vector128.Create((ReadOnlySpan<int>)sl.Slice(4, 4));
+            StraddleShiftLeft2 = Vector128.Create((ReadOnlySpan<int>)sl.Slice(8, 4));
+            StraddleShiftLeft3 = Vector128.Create((ReadOnlySpan<int>)sl.Slice(12, 4));
         }
     }
 
@@ -133,6 +223,38 @@ public sealed partial class FastLanesBitUnpacker
         internal readonly Vector256<ulong> LoNextFromHighMask;
         /// <summary>AVX2 straddling source selector mask for lanes 4..7.</summary>
         internal readonly Vector256<ulong> HiNextFromHighMask;
+        /// <summary>Portable 8-lane source qword indices for scalable SVE gather.</summary>
+        internal readonly ulong[] QwordIndicesArray;
+        /// <summary>Portable 8-lane right shifts for scalable SVE.</summary>
+        internal readonly ulong[] ShiftAmountsArray;
+        /// <summary>Portable 8-lane next qword indices for scalable SVE gather.</summary>
+        internal readonly ulong[] QwordIndicesNextArray;
+        /// <summary>Portable 8-lane left shifts for scalable SVE straddle reconstruction.</summary>
+        internal readonly ulong[] ShiftLeftAmountsArray;
+        /// <summary>Portable 8-lane straddle masks for scalable SVE.</summary>
+        internal readonly ulong[] StraddleMaskArray;
+        /// <summary>ARM64 64-byte TBL permutation masks for lanes 0..1, 2..3, 4..5, 6..7.</summary>
+        internal readonly Vector128<byte> BytePerm0;
+        internal readonly Vector128<byte> BytePerm1;
+        internal readonly Vector128<byte> BytePerm2;
+        internal readonly Vector128<byte> BytePerm3;
+        /// <summary>ARM64 64-byte TBL 9th-byte straddle permutation masks for lanes 0..1, 2..3, 4..5, 6..7.</summary>
+        internal readonly Vector128<byte> StraddleBytePerm0;
+        internal readonly Vector128<byte> StraddleBytePerm1;
+        internal readonly Vector128<byte> StraddleBytePerm2;
+        internal readonly Vector128<byte> StraddleBytePerm3;
+        /// <summary>ARM64 negative logical right-shift amounts (<c>-bitInByte</c>) for 64-bit USHL.</summary>
+        internal readonly Vector128<long> NegShift0;
+        internal readonly Vector128<long> NegShift1;
+        internal readonly Vector128<long> NegShift2;
+        internal readonly Vector128<long> NegShift3;
+        /// <summary>ARM64 positive left-shift amounts (<c>64 - bitInByte</c>) for 9th-byte straddles.</summary>
+        internal readonly Vector128<long> StraddleShiftLeft0;
+        internal readonly Vector128<long> StraddleShiftLeft1;
+        internal readonly Vector128<long> StraddleShiftLeft2;
+        internal readonly Vector128<long> StraddleShiftLeft3;
+        /// <summary>Indicates whether any lane spans a 9th byte in the byte-TBL path.</summary>
+        internal readonly bool HasByteStraddles;
         /// <summary>Indicates whether any lane crosses a 64-bit word boundary.</summary>
         public readonly bool HasStraddles;
 
@@ -143,11 +265,11 @@ public sealed partial class FastLanesBitUnpacker
         public BitWidthTable64(int bitWidth)
         {
             ulong mask = bitWidth == 64 ? ulong.MaxValue : ((1UL << bitWidth) - 1UL);
-            Span<ulong> qwords = stackalloc ulong[8];
-            Span<ulong> shifts = stackalloc ulong[8];
-            Span<ulong> qwordsNext = stackalloc ulong[8];
-            Span<ulong> shiftsLeft = stackalloc ulong[8];
-            Span<ulong> straddleMasks = stackalloc ulong[8];
+            var qwords = new ulong[8];
+            var shifts = new ulong[8];
+            var qwordsNext = new ulong[8];
+            var shiftsLeft = new ulong[8];
+            var straddleMasks = new ulong[8];
             bool hasStraddles = false;
 
             for (int i = 0; i < 8; i++)
@@ -175,11 +297,17 @@ public sealed partial class FastLanesBitUnpacker
                 }
             }
 
-            QwordIndices = Vector512.Create(qwords);
-            ShiftAmounts = Vector512.Create(shifts);
-            QwordIndicesNext = Vector512.Create(qwordsNext);
-            ShiftLeftAmounts = Vector512.Create(shiftsLeft);
-            StraddleMask = Vector512.Create(straddleMasks);
+            QwordIndicesArray = qwords;
+            ShiftAmountsArray = shifts;
+            QwordIndicesNextArray = qwordsNext;
+            ShiftLeftAmountsArray = shiftsLeft;
+            StraddleMaskArray = straddleMasks;
+
+            QwordIndices = Vector512.Create((ReadOnlySpan<ulong>)qwords);
+            ShiftAmounts = Vector512.Create((ReadOnlySpan<ulong>)shifts);
+            QwordIndicesNext = Vector512.Create((ReadOnlySpan<ulong>)qwordsNext);
+            ShiftLeftAmounts = Vector512.Create((ReadOnlySpan<ulong>)shiftsLeft);
+            StraddleMask = Vector512.Create((ReadOnlySpan<ulong>)straddleMasks);
             ValueMask = Vector512.Create(mask);
             HasStraddles = hasStraddles;
 
@@ -227,6 +355,58 @@ public sealed partial class FastLanesBitUnpacker
             HiFromHighMask = Vector256.Create(hiMask);
             LoNextFromHighMask = Vector256.Create(loNMask);
             HiNextFromHighMask = Vector256.Create(hiNMask);
+
+            Span<byte> bp = stackalloc byte[64];
+            Span<byte> sp = stackalloc byte[64];
+            Span<long> ns = stackalloc long[8];
+            Span<long> sl = stackalloc long[8];
+            bp.Fill(0xFF);
+            sp.Fill(0xFF);
+            bool hasByteStraddles = false;
+
+            for (int i = 0; i < 8; i++)
+            {
+                int startBit = i * bitWidth;
+                int byteStart = startBit >> 3;
+                int bitInByte = startBit & 7;
+
+                for (int b = 0; b < 8; b++)
+                {
+                    int srcIdx = byteStart + b;
+                    bp[i * 8 + b] = srcIdx < 64 ? (byte)srcIdx : (byte)0xFF;
+                }
+                ns[i] = -bitInByte;
+
+                if (bitInByte + bitWidth > 64)
+                {
+                    hasByteStraddles = true;
+                    int ninth = byteStart + 8;
+                    sp[i * 8] = ninth < 64 ? (byte)ninth : (byte)0xFF;
+                    sl[i] = 64 - bitInByte;
+                }
+                else
+                {
+                    sl[i] = 0;
+                }
+            }
+
+            HasByteStraddles = hasByteStraddles;
+            BytePerm0 = Vector128.Create((ReadOnlySpan<byte>)bp.Slice(0, 16));
+            BytePerm1 = Vector128.Create((ReadOnlySpan<byte>)bp.Slice(16, 16));
+            BytePerm2 = Vector128.Create((ReadOnlySpan<byte>)bp.Slice(32, 16));
+            BytePerm3 = Vector128.Create((ReadOnlySpan<byte>)bp.Slice(48, 16));
+            StraddleBytePerm0 = Vector128.Create((ReadOnlySpan<byte>)sp.Slice(0, 16));
+            StraddleBytePerm1 = Vector128.Create((ReadOnlySpan<byte>)sp.Slice(16, 16));
+            StraddleBytePerm2 = Vector128.Create((ReadOnlySpan<byte>)sp.Slice(32, 16));
+            StraddleBytePerm3 = Vector128.Create((ReadOnlySpan<byte>)sp.Slice(48, 16));
+            NegShift0 = Vector128.Create((ReadOnlySpan<long>)ns.Slice(0, 2));
+            NegShift1 = Vector128.Create((ReadOnlySpan<long>)ns.Slice(2, 2));
+            NegShift2 = Vector128.Create((ReadOnlySpan<long>)ns.Slice(4, 2));
+            NegShift3 = Vector128.Create((ReadOnlySpan<long>)ns.Slice(6, 2));
+            StraddleShiftLeft0 = Vector128.Create((ReadOnlySpan<long>)sl.Slice(0, 2));
+            StraddleShiftLeft1 = Vector128.Create((ReadOnlySpan<long>)sl.Slice(2, 2));
+            StraddleShiftLeft2 = Vector128.Create((ReadOnlySpan<long>)sl.Slice(4, 2));
+            StraddleShiftLeft3 = Vector128.Create((ReadOnlySpan<long>)sl.Slice(6, 2));
         }
     }
 

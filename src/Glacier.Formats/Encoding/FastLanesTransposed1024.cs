@@ -1,11 +1,14 @@
 namespace Glacier.Formats.Encoding;
 
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
+
+#pragma warning disable SYSLIB5003
 
 /// <summary>
 /// True transposed 1024-lane FastLanes (FLMM1024) bit-packing and unpacking engine for 32-bit unsigned integers.
@@ -200,9 +203,90 @@ public static class FastLanesTransposed1024
         {
             UnpackTransposedVector256(words, transposed, bitWidth);
         }
+        else if (Sve.IsSupported && Vector<uint>.Count > Vector128<uint>.Count)
+        {
+            UnpackTransposedSve(words, transposed, bitWidth);
+        }
         else if ((AdvSimd.IsSupported || Sse2.IsSupported) && Vector128.IsHardwareAccelerated)
         {
             UnpackTransposedVector128(words, transposed, bitWidth);
+        }
+        else if (Sve.IsSupported)
+        {
+            UnpackTransposedSve(words, transposed, bitWidth);
+        }
+        else
+        {
+            UnpackTransposedScalar(words, transposed, bitWidth);
+        }
+
+        Untranspose(transposed, destination);
+    }
+
+    /// <summary>Unpacks 1024 values from FLMM1024 format using <see cref="Vector512"/> (falls back to scalar if unavailable).</summary>
+    /// <param name="packed">The packed input bytes.</param>
+    /// <param name="destination">The destination span of at least 1024 elements.</param>
+    /// <param name="bitWidth">The bit-width (0 to 32).</param>
+    public static void Unpack1024Vector512(ReadOnlySpan<byte> packed, Span<uint> destination, int bitWidth)
+        => Unpack1024WithTier(packed, destination, bitWidth, tier: 512);
+
+    /// <summary>Unpacks 1024 values from FLMM1024 format using <see cref="Vector256"/> (falls back to scalar if unavailable).</summary>
+    /// <param name="packed">The packed input bytes.</param>
+    /// <param name="destination">The destination span of at least 1024 elements.</param>
+    /// <param name="bitWidth">The bit-width (0 to 32).</param>
+    public static void Unpack1024Vector256(ReadOnlySpan<byte> packed, Span<uint> destination, int bitWidth)
+        => Unpack1024WithTier(packed, destination, bitWidth, tier: 256);
+
+    /// <summary>Unpacks 1024 values from FLMM1024 format using <see cref="Vector128"/> (falls back to scalar if unavailable).</summary>
+    /// <param name="packed">The packed input bytes.</param>
+    /// <param name="destination">The destination span of at least 1024 elements.</param>
+    /// <param name="bitWidth">The bit-width (0 to 32).</param>
+    public static void Unpack1024Vector128(ReadOnlySpan<byte> packed, Span<uint> destination, int bitWidth)
+        => Unpack1024WithTier(packed, destination, bitWidth, tier: 128);
+
+    /// <summary>Unpacks 1024 values from FLMM1024 format using Armv9 SVE predicated loops (falls back to scalar if unavailable).</summary>
+    /// <param name="packed">The packed input bytes.</param>
+    /// <param name="destination">The destination span of at least 1024 elements.</param>
+    /// <param name="bitWidth">The bit-width (0 to 32).</param>
+    public static void Unpack1024Sve(ReadOnlySpan<byte> packed, Span<uint> destination, int bitWidth)
+        => Unpack1024WithTier(packed, destination, bitWidth, tier: 1);
+
+    private static void Unpack1024WithTier(ReadOnlySpan<byte> packed, Span<uint> destination, int bitWidth, int tier)
+    {
+        EnsureLittleEndian();
+        ValidateBitWidth(bitWidth);
+        int packedBytes = bitWidth * (BlockSize / 8);
+        if (packed.Length < packedBytes)
+            throw new ArgumentException($"Packed input must contain at least {packedBytes} bytes.", nameof(packed));
+        if (destination.Length < BlockSize)
+            throw new ArgumentException($"Destination must contain at least {BlockSize} elements.", nameof(destination));
+        if (bitWidth == 0)
+        {
+            destination.Slice(0, BlockSize).Clear();
+            return;
+        }
+
+        Span<uint> transposed = stackalloc uint[BlockSize];
+        ReadOnlySpan<uint> words = MemoryMarshal.Cast<byte, uint>(packed.Slice(0, packedBytes));
+        if (bitWidth == 32)
+        {
+            words.Slice(0, BlockSize).CopyTo(transposed);
+        }
+        else if (tier == 512 && Avx512F.IsSupported && Vector512.IsHardwareAccelerated)
+        {
+            UnpackTransposedVector512(words, transposed, bitWidth);
+        }
+        else if (tier == 256 && Avx2.IsSupported && Vector256.IsHardwareAccelerated)
+        {
+            UnpackTransposedVector256(words, transposed, bitWidth);
+        }
+        else if (tier == 128 && (AdvSimd.IsSupported || Sse2.IsSupported) && Vector128.IsHardwareAccelerated)
+        {
+            UnpackTransposedVector128(words, transposed, bitWidth);
+        }
+        else if (tier == 1 && Sve.IsSupported)
+        {
+            UnpackTransposedSve(words, transposed, bitWidth);
         }
         else
         {
@@ -376,6 +460,44 @@ public static class FastLanesTransposed1024
         }
     }
 
+    private static unsafe void UnpackTransposedSve(ReadOnlySpan<uint> words, Span<uint> transposed, int bitWidth)
+    {
+        int step = (int)Sve.Count32BitElements(SveMaskPattern.All);
+        Vector<uint> maskVec = new((1u << bitWidth) - 1u);
+
+        fixed (uint* pWords = words)
+        fixed (uint* pDst = transposed)
+        {
+            for (int row = 0; row < RowsPerLane; row++)
+            {
+                int bitPos = row * bitWidth;
+                int wordRow = bitPos >> 5;
+                int bitOffset = bitPos & 31;
+                int dstBase = row * LaneCount;
+                int srcBase = wordRow * LaneCount;
+                Vector<uint> vShiftR = new((uint)bitOffset);
+                Vector<uint> vShiftL = new((uint)(32 - bitOffset));
+                bool straddles = bitOffset + bitWidth > 32;
+
+                for (int seg = 0; seg < LaneCount; seg += step)
+                {
+                    Vector<uint> pred = Sve.CreateWhileLessThanMask32Bit(seg, LaneCount);
+                    Vector<uint> v = Sve.LoadVector(pred, pWords + srcBase + seg);
+                    if (bitOffset != 0)
+                    {
+                        v = Sve.ShiftRightLogical(v, vShiftR);
+                    }
+                    if (straddles)
+                    {
+                        Vector<uint> hi = Sve.ShiftLeftLogical(Sve.LoadVector(pred, pWords + srcBase + LaneCount + seg), vShiftL);
+                        v |= hi;
+                    }
+                    Sve.StoreAndZip(pred, pDst + dstBase + seg, v & maskVec);
+                }
+            }
+        }
+    }
+
     private static void ValidateBitWidth(int bitWidth)
     {
         if (bitWidth < 0 || bitWidth > 32)
@@ -388,3 +510,5 @@ public static class FastLanesTransposed1024
             throw new PlatformNotSupportedException("FastLanesTransposed1024 requires a little-endian architecture.");
     }
 }
+
+#pragma warning restore SYSLIB5003
