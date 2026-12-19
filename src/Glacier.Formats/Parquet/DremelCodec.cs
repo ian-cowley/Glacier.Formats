@@ -221,7 +221,7 @@ internal static class DremelCodec
     {
         int startEntry = 0;
         var leadLeaf = leafStreams[node.FirstLeafIndex];
-        return MaterializeRange(node, leafStreams, minRepLevel: 0, entryStart: startEntry, entryEnd: leadLeaf.TotalEntries, expectedCount: expectedRowCount);
+        return MaterializeRange(node, leafStreams, minRepLevel: 0, entryStart: startEntry, entryEnd: leadLeaf.TotalEntries, expectedCount: expectedRowCount, minDefLevel: 0);
     }
 
     private static ArrowColumn MaterializeRange(
@@ -230,17 +230,18 @@ internal static class DremelCodec
         int minRepLevel,
         int entryStart,
         int entryEnd,
-        int expectedCount)
+        int expectedCount,
+        int minDefLevel)
     {
         if (node.Kind == ParquetNodeKind.Leaf)
         {
-            return MaterializeLeaf(leafStreams[node.LeafIndex], minRepLevel, entryStart, entryEnd);
+            return MaterializeLeaf(leafStreams[node.LeafIndex], minRepLevel, entryStart, entryEnd, minDefLevel);
         }
 
         if (node.Kind == ParquetNodeKind.Struct)
         {
             var lead = leafStreams[node.FirstLeafIndex];
-            var boundaries = CollectBoundaryIndices(lead.RepLevels, entryStart, entryEnd, minRepLevel);
+            var boundaries = CollectBoundaryIndices(lead.RepLevels, lead.DefLevels, entryStart, entryEnd, minRepLevel, minDefLevel);
             int rowCount = boundaries.Count;
             byte[] nullBitmap = new byte[(rowCount + 7) >> 3];
             int nullCount = 0;
@@ -258,13 +259,13 @@ internal static class DremelCodec
                 }
             }
 
-            int startOrd = CountBoundariesBefore(lead.RepLevels, entryStart, minRepLevel);
+            int startOrd = CountBoundariesBefore(lead.RepLevels, lead.DefLevels, entryStart, minRepLevel, minDefLevel);
             var childCols = new ArrowColumn[node.Children.Count];
             for (int c = 0; c < node.Children.Count; c++)
             {
                 var childNode = node.Children[c];
-                var (cStart, cEnd) = ResolveChildSpanByOrdinal(leafStreams[childNode.FirstLeafIndex], minRepLevel, startOrd, rowCount);
-                childCols[c] = MaterializeRange(childNode, leafStreams, minRepLevel, cStart, cEnd, rowCount);
+                var (cStart, cEnd) = ResolveChildSpanByOrdinal(leafStreams[childNode.FirstLeafIndex], minRepLevel, minDefLevel, startOrd, rowCount);
+                childCols[c] = MaterializeRange(childNode, leafStreams, minRepLevel, cStart, cEnd, rowCount, minDefLevel);
             }
 
             return new ArrowColumn(
@@ -279,7 +280,7 @@ internal static class DremelCodec
 
         // List or Map
         var leadStream = leafStreams[node.FirstLeafIndex];
-        var itemStarts = CollectBoundaryIndices(leadStream.RepLevels, entryStart, entryEnd, minRepLevel);
+        var itemStarts = CollectBoundaryIndices(leadStream.RepLevels, leadStream.DefLevels, entryStart, entryEnd, minRepLevel, minDefLevel);
         int listCount = itemStarts.Count;
 
         int[] offsets = GC.AllocateUninitializedArray<int>(listCount + 1);
@@ -309,25 +310,42 @@ internal static class DremelCodec
                 continue;
             }
 
-            // Collect individual element sub-ranges inside [s, e) where repLevel <= RepeatedRepLevel
+            // Collect individual element sub-ranges inside [s, e) where repLevel <= RepeatedRepLevel,
+            // stopping early if we hit a skipped ancestor sentinel (repLevel <= minRepLevel).
             int subStart = s;
+            int itemEnd = e;
             for (int k = s + 1; k < e; k++)
             {
-                if (leadStream.RepLevels[k] <= (uint)node.RepeatedRepLevel)
+                uint rep = leadStream.RepLevels[k];
+                if (rep <= (uint)minRepLevel)
+                {
+                    itemEnd = k;
+                    break;
+                }
+                if (rep <= (uint)node.RepeatedRepLevel)
                 {
                     elementRanges.Add((subStart, k));
                     currentElemOffset++;
                     subStart = k;
                 }
             }
-            elementRanges.Add((subStart, e));
+            elementRanges.Add((subStart, itemEnd));
             currentElemOffset++;
         }
         offsets[listCount] = currentElemOffset;
 
+        // Pass node.RepeatedDefLevel as minDefLevel so any intervening null/empty list sentinels
+        // (whose defLevel < node.RepeatedDefLevel) are excluded when materializing the child column.
         ArrowColumn childColumn = elementRanges.Count == 0
             ? BuildEmptyColumn(node.Children[0].ArrowField)
-            : MaterializeRange(node.Children[0], leafStreams, node.RepeatedRepLevel, elementRanges[0].Start, elementRanges[^1].End, elementRanges.Count);
+            : MaterializeRange(
+                node.Children[0],
+                leafStreams,
+                node.RepeatedRepLevel,
+                elementRanges[0].Start,
+                elementRanges[^1].End,
+                elementRanges.Count,
+                node.RepeatedDefLevel);
 
         return new ArrowColumn(
             node.ArrowField,
@@ -359,17 +377,17 @@ internal static class DremelCodec
         return new ArrowColumn(field, 0, 0, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty, ReadOnlyMemory<byte>.Empty);
     }
 
-    private static int CountBoundariesBefore(uint[] repLevels, int entryIndex, int maxBoundaryRep)
+    private static int CountBoundariesBefore(uint[] repLevels, uint[] defLevels, int entryIndex, int maxBoundaryRep, int minDefLevel)
     {
         int count = 0;
         for (int i = 0; i < entryIndex; i++)
         {
-            if (repLevels[i] <= (uint)maxBoundaryRep) count++;
+            if (repLevels[i] <= (uint)maxBoundaryRep && defLevels[i] >= (uint)minDefLevel) count++;
         }
         return count;
     }
 
-    private static (int Start, int End) ResolveChildSpanByOrdinal(DecodedLeafStream childLead, int maxBoundaryRep, int startOrd, int ordCount)
+    private static (int Start, int End) ResolveChildSpanByOrdinal(DecodedLeafStream childLead, int maxBoundaryRep, int minDefLevel, int startOrd, int ordCount)
     {
         if (ordCount == 0) return (0, 0);
         int seen = 0;
@@ -377,7 +395,7 @@ internal static class DremelCodec
         int endOrd = startOrd + ordCount;
         for (int i = 0; i < childLead.TotalEntries; i++)
         {
-            if (childLead.RepLevels[i] <= (uint)maxBoundaryRep)
+            if (childLead.RepLevels[i] <= (uint)maxBoundaryRep && childLead.DefLevels[i] >= (uint)minDefLevel)
             {
                 if (seen == startOrd) start = i;
                 if (seen == endOrd) return (start, i);
@@ -387,12 +405,12 @@ internal static class DremelCodec
         return (start < 0 ? 0 : start, childLead.TotalEntries);
     }
 
-    private static List<int> CollectBoundaryIndices(uint[] repLevels, int entryStart, int entryEnd, int maxBoundaryRep)
+    private static List<int> CollectBoundaryIndices(uint[] repLevels, uint[] defLevels, int entryStart, int entryEnd, int maxBoundaryRep, int minDefLevel)
     {
         var list = new List<int>();
         for (int i = entryStart; i < entryEnd; i++)
         {
-            if (repLevels[i] <= (uint)maxBoundaryRep)
+            if (repLevels[i] <= (uint)maxBoundaryRep && defLevels[i] >= (uint)minDefLevel)
             {
                 list.Add(i);
             }
@@ -404,12 +422,13 @@ internal static class DremelCodec
         DecodedLeafStream stream,
         int minRepLevel,
         int entryStart,
-        int entryEnd)
+        int entryEnd,
+        int minDefLevel)
     {
         int count = 0;
         for (int i = entryStart; i < entryEnd; i++)
         {
-            if (stream.RepLevels[i] <= (uint)minRepLevel) count++;
+            if (stream.RepLevels[i] <= (uint)minRepLevel && stream.DefLevels[i] >= (uint)minDefLevel) count++;
         }
 
         if (count == 0)
@@ -429,7 +448,7 @@ internal static class DremelCodec
             int outIdx = 0;
             for (int i = entryStart; i < entryEnd; i++)
             {
-                if (stream.RepLevels[i] > (uint)minRepLevel) continue;
+                if (stream.RepLevels[i] > (uint)minRepLevel || stream.DefLevels[i] < (uint)minDefLevel) continue;
                 offsets[outIdx] = writer.WrittenCount;
                 if (stream.DefLevels[i] == maxDef)
                 {
@@ -465,7 +484,7 @@ internal static class DremelCodec
             int outIdx = 0;
             for (int i = entryStart; i < entryEnd; i++)
             {
-                if (stream.RepLevels[i] > (uint)minRepLevel) continue;
+                if (stream.RepLevels[i] > (uint)minRepLevel || stream.DefLevels[i] < (uint)minDefLevel) continue;
                 if (stream.DefLevels[i] == maxDef)
                 {
                     nullBitmap[outIdx >> 3] |= (byte)(1 << (outIdx & 7));
@@ -489,7 +508,7 @@ internal static class DremelCodec
         int dstIdx = 0;
         for (int i = entryStart; i < entryEnd; i++)
         {
-            if (stream.RepLevels[i] > (uint)minRepLevel) continue;
+            if (stream.RepLevels[i] > (uint)minRepLevel || stream.DefLevels[i] < (uint)minDefLevel) continue;
             if (stream.DefLevels[i] == maxDef)
             {
                 nullBitmap[dstIdx >> 3] |= (byte)(1 << (dstIdx & 7));

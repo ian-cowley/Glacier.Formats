@@ -13,6 +13,10 @@
 
   <ItemGroup>
     <PackageReference Include="Apache.Arrow" />
+    <PackageReference Include="coverlet.collector">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="Parquet.Net" />
     <PackageReference Include="xunit" />

@@ -211,7 +211,8 @@ public static partial class ParquetWriter
                 }
 
                 // Multi-page or non-dictionary path (handles nested Dremel + flat multi-page + all encodings!)
-                var chunkStatsTracker = options.WriteStatistics ? new StatsAccumulator(leaf.PhysicalType, leaf.TypeLength) : null;
+                bool isUnsignedLeaf = leaf.ArrowField.DataType.Id is ArrowTypeId.UInt8 or ArrowTypeId.UInt16 or ArrowTypeId.UInt32 or ArrowTypeId.UInt64;
+                var chunkStatsTracker = options.WriteStatistics ? new StatsAccumulator(leaf.PhysicalType, leaf.TypeLength, isUnsignedLeaf) : null;
                 long chunkNullCount = 0;
 
                 if (totalLeafEntries == 0)
@@ -508,7 +509,8 @@ public static partial class ParquetWriter
 
         if (pageStatsOut == null && (options.WriteStatistics || options.WritePageIndex || bloomFilter != null))
         {
-            var tracker = new StatsAccumulator(leaf.PhysicalType, leaf.TypeLength);
+            bool isUnsignedLeaf = leaf.ArrowField.DataType.Id is ArrowTypeId.UInt8 or ArrowTypeId.UInt16 or ArrowTypeId.UInt32 or ArrowTypeId.UInt64;
+            var tracker = new StatsAccumulator(leaf.PhysicalType, leaf.TypeLength, isUnsignedLeaf);
             AccumulateStatsAndBloom(leaf, pageValueCol, pageDef, (uint)leaf.MaxDefLevel, tracker, bloomFilter, out pageStatsOut);
             if (pageStatsOut != null) pageStatsOut.NullCount = pageNulls;
         }
@@ -1112,7 +1114,8 @@ public static partial class ParquetWriter
         ParquetBloomFilter? bloom,
         out ParquetStatistics? pageStats)
     {
-        var pageTracker = new StatsAccumulator(leaf.PhysicalType, leaf.TypeLength);
+        bool isUnsignedLeaf = leaf.ArrowField.DataType.Id is ArrowTypeId.UInt8 or ArrowTypeId.UInt16 or ArrowTypeId.UInt32 or ArrowTypeId.UInt64;
+        var pageTracker = new StatsAccumulator(leaf.PhysicalType, leaf.TypeLength, isUnsignedLeaf);
         bool allValid = defLevels.IsEmpty;
         int pageNulls = 0;
 
@@ -1207,6 +1210,7 @@ public static partial class ParquetWriter
     {
         private readonly ParquetType _type;
         private readonly int _fixedLen;
+        private readonly bool _isUnsigned;
         private bool _hasValue;
         private int _minI32, _maxI32;
         private long _minI64, _maxI64;
@@ -1215,10 +1219,11 @@ public static partial class ParquetWriter
         private bool _minBool, _maxBool;
         private byte[]? _minBytes, _maxBytes;
 
-        public StatsAccumulator(ParquetType type, int fixedLen)
+        public StatsAccumulator(ParquetType type, int fixedLen, bool isUnsigned = false)
         {
             _type = type;
             _fixedLen = fixedLen;
+            _isUnsigned = isUnsigned;
         }
 
         public void AddBoolean(bool v)
@@ -1231,31 +1236,49 @@ public static partial class ParquetWriter
         public void AddInt32(int v)
         {
             if (!_hasValue) { _minI32 = _maxI32 = v; _hasValue = true; return; }
-            if (v < _minI32) _minI32 = v;
-            if (v > _maxI32) _maxI32 = v;
+            if (_isUnsigned)
+            {
+                uint uv = unchecked((uint)v);
+                if (uv < unchecked((uint)_minI32)) _minI32 = v;
+                if (uv > unchecked((uint)_maxI32)) _maxI32 = v;
+            }
+            else
+            {
+                if (v < _minI32) _minI32 = v;
+                if (v > _maxI32) _maxI32 = v;
+            }
         }
 
         public void AddInt64(long v)
         {
             if (!_hasValue) { _minI64 = _maxI64 = v; _hasValue = true; return; }
-            if (v < _minI64) _minI64 = v;
-            if (v > _maxI64) _maxI64 = v;
+            if (_isUnsigned)
+            {
+                ulong uv = unchecked((ulong)v);
+                if (uv < unchecked((ulong)_minI64)) _minI64 = v;
+                if (uv > unchecked((ulong)_maxI64)) _maxI64 = v;
+            }
+            else
+            {
+                if (v < _minI64) _minI64 = v;
+                if (v > _maxI64) _maxI64 = v;
+            }
         }
 
         public void AddFloat(float v)
         {
             if (float.IsNaN(v)) return;
             if (!_hasValue) { _minF32 = _maxF32 = v; _hasValue = true; return; }
-            if (v < _minF32) _minF32 = v;
-            if (v > _maxF32) _maxF32 = v;
+            if (v < _minF32 || (v == 0f && _minF32 == 0f && float.IsNegative(v) && !float.IsNegative(_minF32))) _minF32 = v;
+            if (v > _maxF32 || (v == 0f && _maxF32 == 0f && !float.IsNegative(v) && float.IsNegative(_maxF32))) _maxF32 = v;
         }
 
         public void AddDouble(double v)
         {
             if (double.IsNaN(v)) return;
             if (!_hasValue) { _minF64 = _maxF64 = v; _hasValue = true; return; }
-            if (v < _minF64) _minF64 = v;
-            if (v > _maxF64) _maxF64 = v;
+            if (v < _minF64 || (v == 0.0 && _minF64 == 0.0 && double.IsNegative(v) && !double.IsNegative(_minF64))) _minF64 = v;
+            if (v > _maxF64 || (v == 0.0 && _maxF64 == 0.0 && !double.IsNegative(v) && double.IsNegative(_maxF64))) _maxF64 = v;
         }
 
         public void AddBytes(ReadOnlySpan<byte> v)
