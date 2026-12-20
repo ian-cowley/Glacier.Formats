@@ -15,8 +15,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Formats</PackageId>
-    <Version>2.0.0</Version>
-    <PackageReleaseNotes>v2.0.0: Full Apache Parquet v1/v2 encodings (RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT), DataPageV2, ZSTD/GZIP/LZ4_RAW/Brotli/Snappy codecs, nested Struct/List/Map Dremel shredding, RowGroup/PageIndex min-max pruning &amp; Split Block Bloom Filters (XxHash64), Compact IPC v2 LZ4/Zstd buffer compression + standard Apache Arrow FlatBuffers IPC, and expanded AVX2/AVX-512F FastLanes SIMD unpacking.</PackageReleaseNotes>
+    <Version>2.0.1</Version>
+    <PackageReleaseNotes>v2.0.1: Added lossless SIGMOD 2024 ALP and ALP-RD floating-point codec (AlpCodec), FastLanesTransposed1024 and FSST codec, .NET 10 ARM64 SVE/AdvSimd TBL FastLanesBitUnpacker paths (Unpack1024Sve), and AVX10.2/SVE/Vector256 AlpZoneMapSummary; hardened Parquet/Arrow bounds, Dremel list offsets, and predicate ordering.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# .NET 10 Native AOT Columnar Interchange Formats: Apache Parquet v1/v2 reader/writer (Uncompressed, Snappy, Zstd, Gzip, Brotli, LZ4/LZ4_RAW; PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT; DataPageV2; nested Struct/List/Map; PageIndex &amp; Split Block Bloom Filters), Glacier Compact Columnar IPC v1/v2 &amp; Apache Arrow FlatBuffers IPC (LZ4_FRAME/ZSTD), AVX-512/AVX2 FastLanesBitUnpacker, and hardware Crc32c / XxHash64.</Description>
