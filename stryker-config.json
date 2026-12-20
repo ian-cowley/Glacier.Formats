@@ -1,0 +1,22 @@
+{
+  "stryker-config": {
+    "project": "Glacier.Formats.csproj",
+    "configuration": "Release",
+    "mutate": [
+      "Arrow/ArrowIpcFramer.cs",
+      "Parquet/ParquetRleCodec.cs",
+      "Parquet/DremelCodec.cs"
+    ],
+    "reporters": [
+      "progress",
+      "json",
+      "html"
+    ],
+    "thresholds": {
+      "high": 90,
+      "low": 80,
+      "break": 80
+    },
+    "concurrency": 4
+  }
+}

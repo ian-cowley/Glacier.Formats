@@ -23,4 +23,8 @@
     <PackageVersion Include="CsCheck" Version="5.0.2" />
     <PackageVersion Include="ZstdSharp.Port" Version="0.8.7" />
   </ItemGroup>
+
+  <ItemGroup>
+    <PackageVersion Include="SharpFuzz" Version="2.3.0" />
+  </ItemGroup>
 </Project>
