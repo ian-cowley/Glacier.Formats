@@ -6,12 +6,13 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 using Glacier.Formats.Hashing;
 
 /// <summary>
 /// Apache Parquet Split Block Bloom Filter (SBBF) using 256-bit (8 x uint32) blocks and canonical XXH64 hashing.
-/// Supports AVX2 vectorized bit testing and insertion with scalar fallback.
+/// Supports AVX2 and ARM64 NEON (AdvSimd) vectorized bit testing and insertion with scalar fallback.
 /// </summary>
 public sealed class ParquetBloomFilter
 {
@@ -33,6 +34,12 @@ public sealed class ParquetBloomFilter
 
     private static readonly Vector256<uint> s_saltVec = Vector256.Create(
         0x47b6137bu, 0x44974d91u, 0x8824ad5bu, 0xa2b7289du,
+        0x705495c7u, 0x2df1424bu, 0x9efc4947u, 0x5c6bfb31u);
+
+    private static readonly Vector128<uint> s_saltVecLo = Vector128.Create(
+        0x47b6137bu, 0x44974d91u, 0x8824ad5bu, 0xa2b7289du);
+
+    private static readonly Vector128<uint> s_saltVecHi = Vector128.Create(
         0x705495c7u, 0x2df1424bu, 0x9efc4947u, 0x5c6bfb31u);
 
     private readonly uint[] _blocks;
@@ -105,6 +112,19 @@ public sealed class ParquetBloomFilter
             return;
         }
 
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            ref uint blockRef = ref _blocks[wordOffset];
+            Vector128<uint> keyVec = Vector128.Create(key);
+            Vector128<uint> bLo = Vector128.LoadUnsafe(ref blockRef);
+            Vector128<uint> bHi = Vector128.LoadUnsafe(ref blockRef, 4);
+            Vector128<uint> mLo = ComputeMaskVector128(keyVec, s_saltVecLo);
+            Vector128<uint> mHi = ComputeMaskVector128(keyVec, s_saltVecHi);
+            AdvSimd.Or(bLo, mLo).StoreUnsafe(ref blockRef);
+            AdvSimd.Or(bHi, mHi).StoreUnsafe(ref blockRef, 4);
+            return;
+        }
+
         for (int i = 0; i < 8; i++)
         {
             uint bit = unchecked(key * Salt[i]) >> 27;
@@ -124,6 +144,20 @@ public sealed class ParquetBloomFilter
             Vector256<uint> blockVec = Vector256.LoadUnsafe(ref _blocks[wordOffset]);
             Vector256<uint> maskVec = ComputeMaskVector(key);
             return Avx.TestC(blockVec, maskVec);
+        }
+
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            ref uint blockRef = ref _blocks[wordOffset];
+            Vector128<uint> keyVec = Vector128.Create(key);
+            Vector128<uint> bLo = Vector128.LoadUnsafe(ref blockRef);
+            Vector128<uint> bHi = Vector128.LoadUnsafe(ref blockRef, 4);
+            Vector128<uint> mLo = ComputeMaskVector128(keyVec, s_saltVecLo);
+            Vector128<uint> mHi = ComputeMaskVector128(keyVec, s_saltVecHi);
+            Vector128<uint> missing = AdvSimd.Or(
+                AdvSimd.BitwiseClear(mLo, bLo),
+                AdvSimd.BitwiseClear(mHi, bHi));
+            return AdvSimd.Arm64.MaxAcross(missing).ToScalar() == 0u;
         }
 
         for (int i = 0; i < 8; i++)
@@ -228,5 +262,13 @@ public sealed class ParquetBloomFilter
         Vector256<uint> prod = Avx2.MultiplyLow(keyVec, s_saltVec);
         Vector256<uint> shifts = Avx2.ShiftRightLogical(prod, 27);
         return Avx2.ShiftLeftLogicalVariable(Vector256<uint>.One, shifts);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<uint> ComputeMaskVector128(Vector128<uint> keyVec, Vector128<uint> saltVec)
+    {
+        Vector128<uint> prod = AdvSimd.Multiply(keyVec, saltVec);
+        Vector128<uint> shifts = AdvSimd.ShiftRightLogical(prod, 27);
+        return AdvSimd.ShiftLogical(Vector128<uint>.One, shifts.AsInt32());
     }
 }

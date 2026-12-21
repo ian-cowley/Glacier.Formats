@@ -5,11 +5,12 @@ using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 using Glacier.Formats.Encoding;
 
 /// <summary>
-/// Vectorized bit-unpacking engine using Vector256/Vector512 SIMD, FastLanes odd-width unpacking,
+/// Vectorized bit-unpacking engine using Vector512/Vector256/ARM64 AdvSimd SIMD, FastLanes odd-width unpacking,
 /// and 64-bit unaligned bit-slicing.
 /// Unpacks variable bit-width integers (0 to 32 bits) at maximum hardware throughput.
 /// </summary>
@@ -105,6 +106,10 @@ public static class VectorizedBitUnpacker
     private static readonly Vector512<uint> Bit4Shifts512 = Vector512.Create(
         0u, 4u, 8u, 12u, 16u, 20u, 24u, 28u,
         0u, 4u, 8u, 12u, 16u, 20u, 24u, 28u);
+    private static readonly Vector128<int> Bit1NegShiftsLo = Vector128.Create(0, -1, -2, -3);
+    private static readonly Vector128<int> Bit1NegShiftsHi = Vector128.Create(-4, -5, -6, -7);
+    private static readonly Vector128<int> Bit2NegShiftsLo = Vector128.Create(0, -2, -4, -6);
+    private static readonly Vector128<int> Bit2NegShiftsHi = Vector128.Create(-8, -10, -12, -14);
 
     /// <summary>
     /// Unpacks 1-bit packed integers from <paramref name="packed"/> into <paramref name="destination"/>.
@@ -142,6 +147,20 @@ public static class VectorizedBitUnpacker
             {
                 var v = Avx2.And(Avx2.ShiftRightLogicalVariable(Vector256.Create((uint)packed[byteIdx++]), shifts), mask1);
                 v.StoreUnsafe(ref Unsafe.Add(ref dstRef, i));
+                i += 8;
+            }
+        }
+        else if (AdvSimd.Arm64.IsSupported && totalValues - i >= 8 && byteIdx < packed.Length)
+        {
+            var mask1 = Vector128<uint>.One;
+            var shiftsLo = Bit1NegShiftsLo;
+            var shiftsHi = Bit1NegShiftsHi;
+            ref uint dstRef = ref MemoryMarshal.GetReference(destination);
+            while (i <= totalValues - 8 && byteIdx < packed.Length)
+            {
+                var vByte = Vector128.Create((uint)packed[byteIdx++]);
+                AdvSimd.And(AdvSimd.ShiftLogical(vByte, shiftsLo), mask1).StoreUnsafe(ref Unsafe.Add(ref dstRef, i));
+                AdvSimd.And(AdvSimd.ShiftLogical(vByte, shiftsHi), mask1).StoreUnsafe(ref Unsafe.Add(ref dstRef, i + 4));
                 i += 8;
             }
         }
@@ -208,6 +227,22 @@ public static class VectorizedBitUnpacker
                 uint word = BinaryPrimitives.ReadUInt16LittleEndian(packed.Slice(byteIdx, 2));
                 var v = Avx2.And(Avx2.ShiftRightLogicalVariable(Vector256.Create(word), shifts), mask2);
                 v.StoreUnsafe(ref Unsafe.Add(ref dstRef, i));
+                byteIdx += 2;
+                i += 8;
+            }
+        }
+        else if (AdvSimd.Arm64.IsSupported && totalValues - i >= 8 && packed.Length - byteIdx >= 2)
+        {
+            var mask2 = Vector128.Create(0x03u);
+            var shiftsLo = Bit2NegShiftsLo;
+            var shiftsHi = Bit2NegShiftsHi;
+            ref uint dstRef = ref MemoryMarshal.GetReference(destination);
+            while (i <= totalValues - 8 && byteIdx + 1 < packed.Length)
+            {
+                uint word = BinaryPrimitives.ReadUInt16LittleEndian(packed.Slice(byteIdx, 2));
+                var vWord = Vector128.Create(word);
+                AdvSimd.And(AdvSimd.ShiftLogical(vWord, shiftsLo), mask2).StoreUnsafe(ref Unsafe.Add(ref dstRef, i));
+                AdvSimd.And(AdvSimd.ShiftLogical(vWord, shiftsHi), mask2).StoreUnsafe(ref Unsafe.Add(ref dstRef, i + 4));
                 byteIdx += 2;
                 i += 8;
             }
@@ -286,6 +321,31 @@ public static class VectorizedBitUnpacker
                 }
             }
         }
+        else if (AdvSimd.Arm64.IsSupported && totalValues - i >= 16 && packed.Length - byteIdx >= 8)
+        {
+            var maskLow = Vector128.Create((byte)0x0F);
+            fixed (byte* pSrc = packed)
+            fixed (uint* pDst = destination)
+            {
+                while (i <= totalValues - 16 && byteIdx <= packed.Length - 8)
+                {
+                    Vector128<byte> packed8 = Vector128.CreateScalarUnsafe(*(ulong*)(pSrc + byteIdx)).AsByte();
+                    Vector128<byte> lo = AdvSimd.And(packed8, maskLow);
+                    Vector128<byte> hi = AdvSimd.And(AdvSimd.ShiftRightLogical(packed8, 4), maskLow);
+                    Vector128<byte> interleaved = AdvSimd.Arm64.ZipLow(lo, hi);
+
+                    Vector128<ushort> u16Lo = AdvSimd.ZeroExtendWideningLower(interleaved.GetLower());
+                    Vector128<ushort> u16Hi = AdvSimd.ZeroExtendWideningUpper(interleaved);
+
+                    AdvSimd.ZeroExtendWideningLower(u16Lo.GetLower()).Store(pDst + i);
+                    AdvSimd.ZeroExtendWideningUpper(u16Lo).Store(pDst + i + 4);
+                    AdvSimd.ZeroExtendWideningLower(u16Hi.GetLower()).Store(pDst + i + 8);
+                    AdvSimd.ZeroExtendWideningUpper(u16Hi).Store(pDst + i + 12);
+                    byteIdx += 8;
+                    i += 16;
+                }
+            }
+        }
 
         while (i <= totalValues - 2 && byteIdx < packed.Length)
         {
@@ -341,6 +401,24 @@ public static class VectorizedBitUnpacker
                 }
             }
         }
+        else if (AdvSimd.Arm64.IsSupported && count - i >= 16)
+        {
+            fixed (byte* pSrc = packed)
+            fixed (uint* pDst = destination)
+            {
+                int limit = count - 16;
+                for (; i <= limit; i += 16)
+                {
+                    Vector128<byte> v8 = Vector128.Load(pSrc + i);
+                    Vector128<ushort> u16Lo = AdvSimd.ZeroExtendWideningLower(v8.GetLower());
+                    Vector128<ushort> u16Hi = AdvSimd.ZeroExtendWideningUpper(v8);
+                    AdvSimd.ZeroExtendWideningLower(u16Lo.GetLower()).Store(pDst + i);
+                    AdvSimd.ZeroExtendWideningUpper(u16Lo).Store(pDst + i + 4);
+                    AdvSimd.ZeroExtendWideningLower(u16Hi.GetLower()).Store(pDst + i + 8);
+                    AdvSimd.ZeroExtendWideningUpper(u16Hi).Store(pDst + i + 12);
+                }
+            }
+        }
 
         for (; i < count; i++)
         {
@@ -384,6 +462,20 @@ public static class VectorizedBitUnpacker
                 for (; i <= limit; i += 8)
                 {
                     Avx2.ConvertToVector256Int32(pSrc + i).AsUInt32().Store(pDst + i);
+                }
+            }
+        }
+        else if (AdvSimd.Arm64.IsSupported && count - i >= 8)
+        {
+            fixed (ushort* pSrc = src)
+            fixed (uint* pDst = destination)
+            {
+                int limit = count - 8;
+                for (; i <= limit; i += 8)
+                {
+                    Vector128<ushort> v16 = Vector128.Load(pSrc + i);
+                    AdvSimd.ZeroExtendWideningLower(v16.GetLower()).Store(pDst + i);
+                    AdvSimd.ZeroExtendWideningUpper(v16).Store(pDst + i + 4);
                 }
             }
         }

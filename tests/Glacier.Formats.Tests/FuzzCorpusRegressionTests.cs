@@ -91,4 +91,22 @@ public sealed class FuzzCorpusRegressionTests
 
         Assert.Throws<InvalidDataException>(() => ArrowStreamReader.ReadSchema(ipc, out _));
     }
+
+    [Fact]
+    public void Parquet_NegativeSchemaNumChildren_ThrowsInvalidDataException()
+    {
+        var rootNeg = new[] { new SchemaElement { Name = "schema", NumChildren = -1 } };
+        Assert.Throws<InvalidDataException>(() => ParquetSchemaTree.FromFileMetaData(rootNeg));
+
+        var childNeg = new[]
+        {
+            new SchemaElement { Name = "schema", NumChildren = 1 },
+            new SchemaElement { Name = "grp", NumChildren = -5 }
+        };
+        Assert.Throws<InvalidDataException>(() => ParquetSchemaTree.FromFileMetaData(childNeg));
+
+        // Exact libFuzzer crash payload from PR #35 CI run 50875896388.
+        byte[] fuzzCrash = Convert.FromBase64String("UEFSMRwcHBwcHBwBAAAAHBweojwcHBwcHBwBJlVVVVVXAAAAAAAAACNVVVUQAAAAAAAcAFBRUhzdHBwgAAAAUEFSMQ==");
+        Assert.Throws<InvalidDataException>(() => ParquetReader.ReadBytes(fuzzCrash));
+    }
 }
