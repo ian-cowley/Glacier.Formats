@@ -2,6 +2,19 @@
 
 All notable changes to **Glacier.Formats** will be documented in this file.
 
+## v2.1.0 (2026-12-21)
+
+### Added
+- Added ARM64 NEON (`AdvSimd`) SIMD hot paths in `ParquetBloomFilter`, `VectorizedBitUnpacker`, and `ByteStreamSplitCodec`, with Apple M6 parity tests (`Arm64NeonParityTests.cs`).
+
+### Fixed
+- Rejected negative Parquet schema `NumChildren` values (both root and struct elements) with `InvalidDataException` in `ParquetSchemaTree` and capped pre-allocated list capacities to remaining schema elements, unblocking SharpFuzz/libFuzzer (`FuzzCorpusRegressionTests.cs`).
+
+### Benchmarks (Apple M6, `.NET 10.0.16`, `macOS 27.3.0`)
+- `parquet_bloom_filter_check` (`100K` lookups): `0.1031 ms` median (`969.93 M checks/s`).
+- `bit_unpack_4bit` / `8bit` / `16bit` (`N=1,048,576`): `28.13` / `82.32` / `81.84 GB/s` output.
+- `byte_stream_split_encode_f32` / `decode_f32` (`4 MiB`): `40.68` / `61.95 GB/s`.
+
 ## v2.0.0 — Modern Parquet, Apache Arrow IPC, 64-bit SIMD & Native AOT
 
 ### Added
