@@ -1,4 +1,4 @@
-# Tutorial 01: Getting Started with Glacier.Formats (`v2.0.0`)
+# Tutorial 01: Getting Started with Glacier.Formats (`v2.1.0`)
 
 This walkthrough constructs an `ArrowRecordBatch`, writes and prunes a Parquet v2 file (`Zstd` + `DATA_PAGE_V2` + `DELTA_BINARY_PACKED` + `BYTE_STREAM_SPLIT` + Bloom filter), exchanges data over standard Apache Arrow `ARROW1` IPC, and runs FastLanes SIMD bit-unpacking.
 
@@ -6,7 +6,7 @@ This walkthrough constructs an `ArrowRecordBatch`, writes and prunes a Parquet v
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Glacier.Formats" Version="2.0.0" />
+  <PackageReference Include="Glacier.Formats" Version="2.1.0" />
 </ItemGroup>
 ```
 
