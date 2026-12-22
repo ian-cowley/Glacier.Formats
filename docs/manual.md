@@ -1,4 +1,4 @@
-# API & Usage Manual (`v2.0.0`)
+# API & Usage Manual (`v2.1.0`)
 
 `Glacier.Formats` organizes zero-allocation columnar serialization and SIMD primitives across five public namespaces:
 1. `Glacier.Formats.Parquet`
@@ -31,7 +31,7 @@
   - `Predicate`: composable AST via `ParquetPredicate.Eq`, `Neq`, `Gt`, `Gte`, `Lt`, `Lte`, `Between`, `In`, `And`, `Or` with typed literals `ParquetValue.FromInt32`, `FromInt64`, `FromFloat`, `FromDouble`, `FromBoolean`, `FromString`, `FromBytes`.
   - `UsePageIndex` (default `true`) and `UseBloomFilters` (default `true`) prune row groups and individual pages before decoding.
 - **`ParquetBloomFilter` & Low-Level Encodings**:
-  - `ParquetBloomFilter`: 256-bit Split Block Bloom Filter (`OptimalNumBytes`, `InsertInt32`, `MightContainInt32`, `FromBitset`, and AVX2 `Avx.TestC` probes).
+  - `ParquetBloomFilter`: 256-bit Split Block Bloom Filter (`OptimalNumBytes`, `InsertInt32`, `MightContainInt32`, `FromBitset`, and AVX2 `Avx.TestC` / ARM64 NEON `AdvSimd` probes).
   - `DeltaBinaryPackedCodec`, `DeltaByteArrayCodec`, `ByteStreamSplitCodec` in `Glacier.Formats.Parquet.Encodings`.
 
 ---
@@ -67,7 +67,7 @@
   - `Unpack16(ReadOnlySpan<byte> packed, Span<uint> destination, int bitWidth)`: AVX2 / scalar bit-unpacking of 16 32-bit lanes across `1..32` bits (`Unpack16_Vector256` accelerated).
   - `Unpack8Lanes64(ReadOnlySpan<byte> packed, Span<ulong> destination, int bitWidth)`: AVX2 / scalar bit-unpacking of 8 64-bit lanes across `1..64` bits (`Unpack8_64_Vector256` accelerated).
 - **`VectorizedBitUnpacker`**:
-  - Parquet RLE/Bit-Packed helper supporting `Avx512F`, `Avx2`, and scalar paths across 32-bit and 64-bit (`Unpack64`, `UnpackGeneric64`) values.
+  - Parquet RLE/Bit-Packed helper supporting `Avx512F`, `Avx2`, ARM64 NEON (`AdvSimd`), and scalar paths across 32-bit and 64-bit (`Unpack64`, `UnpackGeneric64`) values.
 
 ---
 
