@@ -65,9 +65,13 @@ internal sealed class ParquetSchemaTree
         int cursor = 0;
         var root = schemaElements[cursor++];
         int rootChildren = root.NumChildren ?? (schemaElements.Count - 1);
+        if (rootChildren < 0)
+        {
+            throw new InvalidDataException($"Invalid Parquet schema root NumChildren: {rootChildren}.");
+        }
 
-        var topNodes = new List<ParquetSchemaNode>(rootChildren);
-        var topFields = new List<ArrowField>(rootChildren);
+        var topNodes = new List<ParquetSchemaNode>(Math.Min(rootChildren, schemaElements.Count - cursor));
+        var topFields = new List<ArrowField>(Math.Min(rootChildren, schemaElements.Count - cursor));
         var leaves = new List<ParquetSchemaNode>();
         var path = new List<string>();
         bool isFlat = true;
@@ -192,6 +196,10 @@ internal sealed class ParquetSchemaTree
         // Group node
         isFlat = false;
         int childCount = elem.NumChildren.Value;
+        if (childCount < 0)
+        {
+            throw new InvalidDataException($"Invalid Parquet schema element '{elem.Name}' NumChildren: {childCount}.");
+        }
         bool isListGroup = elem.LogicalType?.Kind == ParquetLogicalTypeKind.List || elem.ConvertedType == 3;
         bool isMapGroup = elem.LogicalType?.Kind == ParquetLogicalTypeKind.Map || elem.ConvertedType is 1 or 2;
 
@@ -302,8 +310,9 @@ internal sealed class ParquetSchemaTree
         }
 
         // General Struct (or repeated Struct)
-        var structChildren = new List<ParquetSchemaNode>(childCount);
-        var structFields = new List<ArrowField>(childCount);
+        int structCap = Math.Min(childCount, elements.Count - cursor);
+        var structChildren = new List<ParquetSchemaNode>(structCap);
+        var structFields = new List<ArrowField>(structCap);
         for (int c = 0; c < childCount && cursor < elements.Count; c++)
         {
             var child = ParseNode(elements, ref cursor, nextRep, nextDef, path, leaves, ref isFlat);

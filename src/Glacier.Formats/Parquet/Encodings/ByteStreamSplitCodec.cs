@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 /// <summary>
@@ -121,6 +122,44 @@ public static class ByteStreamSplitCodec
                 Unsafe.WriteUnaligned(ref Unsafe.Add(ref s3, i), u.GetElement(3));
             }
         }
+        else if (AdvSimd.Arm64.IsSupported && count >= 4)
+        {
+            if (count >= 16)
+            {
+                int limit16 = count - 16;
+                for (; i <= limit16; i += 16)
+                {
+                    int off = i * 4;
+                    Vector128<byte> v0 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off));
+                    Vector128<byte> v1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 16));
+                    Vector128<byte> v2 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 32));
+                    Vector128<byte> v3 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 48));
+
+                    Vector128<byte> e01 = AdvSimd.Arm64.UnzipEven(v0, v1);
+                    Vector128<byte> o01 = AdvSimd.Arm64.UnzipOdd(v0, v1);
+                    Vector128<byte> e23 = AdvSimd.Arm64.UnzipEven(v2, v3);
+                    Vector128<byte> o23 = AdvSimd.Arm64.UnzipOdd(v2, v3);
+
+                    AdvSimd.Arm64.UnzipEven(e01, e23).StoreUnsafe(ref Unsafe.Add(ref s0, i));
+                    AdvSimd.Arm64.UnzipEven(o01, o23).StoreUnsafe(ref Unsafe.Add(ref s1, i));
+                    AdvSimd.Arm64.UnzipOdd(e01, e23).StoreUnsafe(ref Unsafe.Add(ref s2, i));
+                    AdvSimd.Arm64.UnzipOdd(o01, o23).StoreUnsafe(ref Unsafe.Add(ref s3, i));
+                }
+            }
+
+            Vector128<byte> shuf = s_shuffle4x4;
+            int limit = count - 4;
+            for (; i <= limit; i += 4)
+            {
+                Vector128<byte> v = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, i * 4));
+                Vector128<byte> t = AdvSimd.Arm64.VectorTableLookup(v, shuf);
+                Vector128<uint> u = t.AsUInt32();
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref s0, i), u.GetElement(0));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref s1, i), u.GetElement(1));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref s2, i), u.GetElement(2));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref s3, i), u.GetElement(3));
+            }
+        }
 
         for (; i < count; i++)
         {
@@ -167,6 +206,32 @@ public static class ByteStreamSplitCodec
                 w3.AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 4 + 48));
             }
         }
+        else if (AdvSimd.Arm64.IsSupported && count >= 16)
+        {
+            int limit = count - 16;
+            for (; i <= limit; i += 16)
+            {
+                Vector128<byte> b0 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s0, i));
+                Vector128<byte> b1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s1, i));
+                Vector128<byte> b2 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s2, i));
+                Vector128<byte> b3 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s3, i));
+
+                Vector128<byte> u01Lo = AdvSimd.Arm64.ZipLow(b0, b1);
+                Vector128<byte> u01Hi = AdvSimd.Arm64.ZipHigh(b0, b1);
+                Vector128<byte> u23Lo = AdvSimd.Arm64.ZipLow(b2, b3);
+                Vector128<byte> u23Hi = AdvSimd.Arm64.ZipHigh(b2, b3);
+
+                Vector128<ushort> w0 = AdvSimd.Arm64.ZipLow(u01Lo.AsUInt16(), u23Lo.AsUInt16());
+                Vector128<ushort> w1 = AdvSimd.Arm64.ZipHigh(u01Lo.AsUInt16(), u23Lo.AsUInt16());
+                Vector128<ushort> w2 = AdvSimd.Arm64.ZipLow(u01Hi.AsUInt16(), u23Hi.AsUInt16());
+                Vector128<ushort> w3 = AdvSimd.Arm64.ZipHigh(u01Hi.AsUInt16(), u23Hi.AsUInt16());
+
+                w0.AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 4));
+                w1.AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 4 + 16));
+                w2.AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 4 + 32));
+                w3.AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 4 + 48));
+            }
+        }
 
         for (; i < count; i++)
         {
@@ -190,7 +255,52 @@ public static class ByteStreamSplitCodec
         ref byte s6 = ref Unsafe.Add(ref s5, count);
         ref byte s7 = ref Unsafe.Add(ref s6, count);
 
-        for (int i = 0; i < count; i++)
+        int i = 0;
+        if (AdvSimd.Arm64.IsSupported && count >= 16)
+        {
+            int limit = count - 16;
+            for (; i <= limit; i += 16)
+            {
+                int off = i * 8;
+                Vector128<byte> v0 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off));
+                Vector128<byte> v1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 16));
+                Vector128<byte> v2 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 32));
+                Vector128<byte> v3 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 48));
+                Vector128<byte> v4 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 64));
+                Vector128<byte> v5 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 80));
+                Vector128<byte> v6 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 96));
+                Vector128<byte> v7 = Vector128.LoadUnsafe(ref Unsafe.Add(ref src, off + 112));
+
+                Vector128<byte> e01 = AdvSimd.Arm64.UnzipEven(v0, v1);
+                Vector128<byte> o01 = AdvSimd.Arm64.UnzipOdd(v0, v1);
+                Vector128<byte> e23 = AdvSimd.Arm64.UnzipEven(v2, v3);
+                Vector128<byte> o23 = AdvSimd.Arm64.UnzipOdd(v2, v3);
+                Vector128<byte> e45 = AdvSimd.Arm64.UnzipEven(v4, v5);
+                Vector128<byte> o45 = AdvSimd.Arm64.UnzipOdd(v4, v5);
+                Vector128<byte> e67 = AdvSimd.Arm64.UnzipEven(v6, v7);
+                Vector128<byte> o67 = AdvSimd.Arm64.UnzipOdd(v6, v7);
+
+                Vector128<byte> a03 = AdvSimd.Arm64.UnzipEven(e01, e23);
+                Vector128<byte> c03 = AdvSimd.Arm64.UnzipOdd(e01, e23);
+                Vector128<byte> b03 = AdvSimd.Arm64.UnzipEven(o01, o23);
+                Vector128<byte> d03 = AdvSimd.Arm64.UnzipOdd(o01, o23);
+                Vector128<byte> a47 = AdvSimd.Arm64.UnzipEven(e45, e67);
+                Vector128<byte> c47 = AdvSimd.Arm64.UnzipOdd(e45, e67);
+                Vector128<byte> b47 = AdvSimd.Arm64.UnzipEven(o45, o67);
+                Vector128<byte> d47 = AdvSimd.Arm64.UnzipOdd(o45, o67);
+
+                AdvSimd.Arm64.UnzipEven(a03, a47).StoreUnsafe(ref Unsafe.Add(ref s0, i));
+                AdvSimd.Arm64.UnzipEven(b03, b47).StoreUnsafe(ref Unsafe.Add(ref s1, i));
+                AdvSimd.Arm64.UnzipEven(c03, c47).StoreUnsafe(ref Unsafe.Add(ref s2, i));
+                AdvSimd.Arm64.UnzipEven(d03, d47).StoreUnsafe(ref Unsafe.Add(ref s3, i));
+                AdvSimd.Arm64.UnzipOdd(a03, a47).StoreUnsafe(ref Unsafe.Add(ref s4, i));
+                AdvSimd.Arm64.UnzipOdd(b03, b47).StoreUnsafe(ref Unsafe.Add(ref s5, i));
+                AdvSimd.Arm64.UnzipOdd(c03, c47).StoreUnsafe(ref Unsafe.Add(ref s6, i));
+                AdvSimd.Arm64.UnzipOdd(d03, d47).StoreUnsafe(ref Unsafe.Add(ref s7, i));
+            }
+        }
+
+        for (; i < count; i++)
         {
             ulong v = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, i * 8));
             Unsafe.Add(ref s0, i) = (byte)v;
@@ -258,6 +368,49 @@ public static class ByteStreamSplitCodec
                 Sse2.UnpackHigh(q1L, q3L).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 80));
                 Sse2.UnpackLow(q1H, q3H).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 96));
                 Sse2.UnpackHigh(q1H, q3H).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 112));
+            }
+        }
+        else if (AdvSimd.Arm64.IsSupported && count >= 16)
+        {
+            int limit = count - 16;
+            for (; i <= limit; i += 16)
+            {
+                Vector128<byte> b0 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s0, i));
+                Vector128<byte> b1 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s1, i));
+                Vector128<byte> b2 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s2, i));
+                Vector128<byte> b3 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s3, i));
+                Vector128<byte> b4 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s4, i));
+                Vector128<byte> b5 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s5, i));
+                Vector128<byte> b6 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s6, i));
+                Vector128<byte> b7 = Vector128.LoadUnsafe(ref Unsafe.Add(ref s7, i));
+
+                Vector128<ushort> u01L = AdvSimd.Arm64.ZipLow(b0, b1).AsUInt16();
+                Vector128<ushort> u01H = AdvSimd.Arm64.ZipHigh(b0, b1).AsUInt16();
+                Vector128<ushort> u23L = AdvSimd.Arm64.ZipLow(b2, b3).AsUInt16();
+                Vector128<ushort> u23H = AdvSimd.Arm64.ZipHigh(b2, b3).AsUInt16();
+                Vector128<ushort> u45L = AdvSimd.Arm64.ZipLow(b4, b5).AsUInt16();
+                Vector128<ushort> u45H = AdvSimd.Arm64.ZipHigh(b4, b5).AsUInt16();
+                Vector128<ushort> u67L = AdvSimd.Arm64.ZipLow(b6, b7).AsUInt16();
+                Vector128<ushort> u67H = AdvSimd.Arm64.ZipHigh(b6, b7).AsUInt16();
+
+                Vector128<uint> q0L = AdvSimd.Arm64.ZipLow(u01L, u23L).AsUInt32();
+                Vector128<uint> q0H = AdvSimd.Arm64.ZipHigh(u01L, u23L).AsUInt32();
+                Vector128<uint> q1L = AdvSimd.Arm64.ZipLow(u01H, u23H).AsUInt32();
+                Vector128<uint> q1H = AdvSimd.Arm64.ZipHigh(u01H, u23H).AsUInt32();
+
+                Vector128<uint> q2L = AdvSimd.Arm64.ZipLow(u45L, u67L).AsUInt32();
+                Vector128<uint> q2H = AdvSimd.Arm64.ZipHigh(u45L, u67L).AsUInt32();
+                Vector128<uint> q3L = AdvSimd.Arm64.ZipLow(u45H, u67H).AsUInt32();
+                Vector128<uint> q3H = AdvSimd.Arm64.ZipHigh(u45H, u67H).AsUInt32();
+
+                AdvSimd.Arm64.ZipLow(q0L, q2L).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8));
+                AdvSimd.Arm64.ZipHigh(q0L, q2L).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 16));
+                AdvSimd.Arm64.ZipLow(q0H, q2H).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 32));
+                AdvSimd.Arm64.ZipHigh(q0H, q2H).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 48));
+                AdvSimd.Arm64.ZipLow(q1L, q3L).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 64));
+                AdvSimd.Arm64.ZipHigh(q1L, q3L).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 80));
+                AdvSimd.Arm64.ZipLow(q1H, q3H).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 96));
+                AdvSimd.Arm64.ZipHigh(q1H, q3H).AsByte().StoreUnsafe(ref Unsafe.Add(ref dst, i * 8 + 112));
             }
         }
 

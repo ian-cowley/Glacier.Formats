@@ -1,4 +1,4 @@
-# Architecture Overview (`v2.0.0`)
+# Architecture Overview (`v2.1.0`)
 
 `Glacier.Formats` is a pure-managed, Native AOT-compatible (`IsAotCompatible=true`, `<EnableTrimAnalyzer>true</EnableTrimAnalyzer>`, `<EnableAotAnalyzer>true</EnableAotAnalyzer>`, zero `System.Reflection`) .NET 10 library organized around three zero-copy columnar subsystems and hardware-accelerated primitives.
 
@@ -10,7 +10,7 @@ flowchart TB
         PR["ParquetReader / ParquetWriter\n(V1 + V2, Nested Dremel, Pruning)"]
         CS["ArrowStreamReader / ArrowStreamWriter\n(Compact IPC v1 + v2 LZ4/Zstd)"]
         AA["ApacheArrowIpcReader / ApacheArrowIpcWriter\n(FlatBuffers Stream + ARROW1 File)"]
-        FL["FastLanesBitUnpacker / VectorizedBitUnpacker\n(AVX2 + AVX512F, 1..64-bit)"]
+        FL["FastLanesBitUnpacker / VectorizedBitUnpacker\n(AVX2 + AVX512F + AdvSimd, 1..64-bit)"]
         HS["Crc32c & XxHash64\n(Hardware CRC32 + Bloom Hash)"]
     end
 
@@ -48,5 +48,5 @@ flowchart TB
 - **Standard Apache Arrow IPC:** `ApacheArrowIpcWriter`, `ApacheArrowIpcReader`, and `ArrowFlatBuffers` implement standard Apache Arrow FlatBuffers IPC streams and `ARROW1` random-access files with `BodyCompression` (`LZ4_FRAME`, `ZSTD`), `DictionaryBatch` support, and nested types—with zero reflection or schema-codegen dependency.
 
 ### 3. SIMD Bit-Unpacking & Checksums (`Glacier.Formats.Encoding`, `Glacier.Formats.Hashing`)
-- **FastLanes & Parquet RLE/BP:** `FastLanesBitUnpacker` provides `Unpack16` / `Unpack16_Vector256` (1–32 bits) and `Unpack8Lanes64` / `Unpack8_64_Vector256` (1–64 bits) using AVX2 shuffle/shift kernels, while `VectorizedBitUnpacker` adds `Avx512F` unpacking paths and 64-bit `Unpack64` / `UnpackGeneric64`.
-- **Hashing & Bloom Probes:** `Crc32c` uses x86 SSE4.2 `Crc32` / ARM `Crc32` intrinsics with a Sarwate lookup fallback; `XxHash64` implements canonical XXH64 (`Parquet` Bloom Filter spec) paired with `Avx.TestC` 256-bit block probes in `ParquetBloomFilter`.
+- **FastLanes & Parquet RLE/BP:** `FastLanesBitUnpacker` provides `Unpack16` / `Unpack16_Vector256` (1–32 bits) and `Unpack8Lanes64` / `Unpack8_64_Vector256` (1–64 bits) using AVX2 shuffle/shift kernels, while `VectorizedBitUnpacker` and `ByteStreamSplitCodec` add `Avx512F` and ARM64 NEON (`AdvSimd`) paths across 32-bit and 64-bit (`Unpack64`, `UnpackGeneric64`) values.
+- **Hashing & Bloom Probes:** `Crc32c` uses x86 SSE4.2 `Crc32` / ARM `Crc32` intrinsics with a Sarwate lookup fallback; `XxHash64` implements canonical XXH64 (`Parquet` Bloom Filter spec) paired with `Avx.TestC` and ARM64 NEON `AdvSimd` 256-bit block probes in `ParquetBloomFilter`.

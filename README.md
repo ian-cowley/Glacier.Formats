@@ -1,4 +1,4 @@
-# Glacier.Formats (`v2.0.0`)
+# Glacier.Formats (`v2.1.0`)
 
 **Zero-allocation, Native AOT-compatible Apache Parquet (v1 & v2), Apache Arrow IPC, Compact Columnar IPC, FastLanes SIMD bit-unpacking, and hardware hashing for .NET 10+.**
 
@@ -9,13 +9,13 @@
 - **Apache Parquet v1 & v2 (`Glacier.Formats.Parquet`)**:
   - **Encodings:** `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`, and `RLE` booleans.
   - **Pages & Compression:** `DATA_PAGE_V1` and `DATA_PAGE_V2` (`ParquetPageVersion.V2`), `SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP`, and `BROTLI`.
-  - **Nested Schemas & Pruning:** Dremel shredding/reconstruction for nested `Struct`, `List`, and `Map`; column projection (`ParquetReadOptions.Columns`); row-group min/max statistics, `ColumnIndex` / `OffsetIndex` page pruning, and 256-bit Split Block `ParquetBloomFilter` (`XxHash64` + AVX2 probes) via composable `ParquetPredicate`.
+  - **Nested Schemas & Pruning:** Dremel shredding/reconstruction for nested `Struct`, `List`, and `Map`; column projection (`ParquetReadOptions.Columns`); row-group min/max statistics, `ColumnIndex` / `OffsetIndex` page pruning, and 256-bit Split Block `ParquetBloomFilter` (`XxHash64` + AVX2 / ARM64 NEON `AdvSimd` probes) via composable `ParquetPredicate`.
 - **Arrow Memory Model & IPC (`Glacier.Formats.Arrow`)**:
   - Zero-copy `ArrowRecordBatch`, `ArrowColumn`, `ArrowSchema` supporting `Struct`, `List`, `Map`, `FixedSizeBinary`, `Float16`, `LargeUtf8`, `LargeBinary`, `Decimal128`, and all primitive Arrow types.
   - **Compact Columnar IPC (v1 & v2):** `ArrowStreamWriter` / `ArrowStreamReader` with optional per-buffer `LZ4_FRAME` and `ZSTD` compression (`ArrowIpcOptions`).
   - **Standard Apache Arrow FlatBuffers IPC:** Zero-reflection `ApacheArrowIpcWriter` / `ApacheArrowIpcReader` supporting IPC streams, `ARROW1` random-access files, `DictionaryBatch`, nested schemas, and `LZ4_FRAME` / `ZSTD` `BodyCompression`.
 - **SIMD Bit-Unpacking & Hashing (`Glacier.Formats.Encoding`, `Glacier.Formats.Hashing`)**:
-  - `FastLanesBitUnpacker`: AVX2-accelerated `Unpack16` (`1..32`-bit) and `Unpack8Lanes64` (`1..64`-bit); `VectorizedBitUnpacker` with AVX-512F and AVX2 paths.
+  - `FastLanesBitUnpacker`: AVX2-accelerated `Unpack16` (`1..32`-bit) and `Unpack8Lanes64` (`1..64`-bit); `VectorizedBitUnpacker` and `ByteStreamSplitCodec` with AVX-512F, AVX2, and ARM64 NEON (`AdvSimd`) paths.
   - `Crc32c` (hardware SSE4.2 / ARM `CRC32` intrinsics) and `XxHash64` (Parquet Split Block Bloom Filter XXH64).
 
 ---
@@ -87,6 +87,14 @@ IReadOnlyList<ArrowRecordBatch> decoded = ApacheArrowIpcReader.ReadBytes(arrowFi
 | `SnappyCodec.Compress` / `Decompress` (1 MiB) | `0.064 ms` / `0.256 ms` | `0 B` |
 | `ArrowStreamWriter` / `Reader` (Compact IPC v1, 100k rows) | `0.027 ms` / `0.131 ms` | `40 B` / `1,200,950 B` |
 | `ApacheArrowIpcWriter` / `Reader` (`ARROW1` `Zstd`, 100k rows) | `10.858 ms` / `3.043 ms` | `1,134,034 B` / `1,566,522 B` |
+
+### Apple Silicon M6 ARM64 NEON (`.NET 10.0.16`, `macOS 27.3.0`, `AdvSimd`)
+
+| Operation | Shape / Scope | Median Latency | Throughput |
+| :--- | :--- | ---: | ---: |
+| `ParquetBloomFilter` (`parquet_bloom_filter_check`) | `100K` lookups | `0.1022 ms` | **978.95 M checks/s** |
+| `VectorizedBitUnpacker` (`bit_unpack_8bit` / `16bit` / `4bit`) | `N = 1,048,576` | `0.0509` / `0.0541` / `0.1490 ms` | **82.40 / 77.53 / 28.15 GB/s** (out) |
+| `ByteStreamSplitCodec` (`encode_f32` / `decode_f32`) | `4 MiB` FP32 | `0.0885` / `0.0690 ms` | **47.42 / 60.79 GB/s** |
 
 ---
 
