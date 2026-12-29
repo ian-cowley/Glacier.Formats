@@ -18,7 +18,6 @@ using Glacier.Formats.Hashing;
 using Glacier.Formats.Parquet;
 using Glacier.Formats.Parquet.Encodings;
 using global::Parquet;
-using global::Parquet.Data;
 using global::Parquet.Schema;
 using Xunit;
 
@@ -470,21 +469,24 @@ public class V2UpgradeTests
         byte[] bytes = GlacierParquetWriter.WriteToBytes(batch, wOpts);
 
         using (var ms = new MemoryStream(bytes, writable: false))
-        using (var pqNetReader = await global::Parquet.ParquetReader.CreateAsync(ms))
+        await using (var pqNetReader = await global::Parquet.ParquetReader.CreateAsync(ms))
         {
             Assert.Equal(1, pqNetReader.RowGroupCount);
             using var rg = pqNetReader.OpenRowGroupReader(0);
             var fields = pqNetReader.Schema.GetDataFields();
-            var idCol = await rg.ReadColumnAsync(fields[0]);
-            var scoreCol = await rg.ReadColumnAsync(fields[3]);
-            var labelCol = await rg.ReadColumnAsync(fields[4]);
+            var idCol = new int[150];
+            var scoreCol = new double[150];
+            var labelCol = new string?[150];
+            await rg.ReadAsync(fields[0], idCol.AsMemory());
+            await rg.ReadAsync(fields[3], scoreCol.AsMemory());
+            await rg.ReadAsync(fields[4], labelCol.AsMemory());
 
             for (int i = 0; i < 150; i++)
             {
-                Assert.Equal(batch.Column(0).GetInt32(i), ((int[])idCol.Data)[i]);
-                Assert.Equal(batch.Column(3).GetDouble(i), ((double[])scoreCol.Data)[i], 6);
-                if (batch.Column(4).IsNull(i)) Assert.Null(((string?[])labelCol.Data)[i]);
-                else Assert.Equal(batch.Column(4).GetString(i), ((string?[])labelCol.Data)[i]);
+                Assert.Equal(batch.Column(0).GetInt32(i), idCol[i]);
+                Assert.Equal(batch.Column(3).GetDouble(i), scoreCol[i], 6);
+                if (batch.Column(4).IsNull(i)) Assert.Null(labelCol[i]);
+                else Assert.Equal(batch.Column(4).GetString(i), labelCol[i]);
             }
         }
 
@@ -499,17 +501,33 @@ public class V2UpgradeTests
         double[] pVals = Enumerable.Range(0, 120).Select(i => i * 1.5).ToArray();
 
         using var pqMs = new MemoryStream();
-        var pqOpts = new global::Parquet.ParquetOptions { UseDictionaryEncoding = true, UseDeltaBinaryPackedEncoding = true };
-        using (var pqWriter = await global::Parquet.ParquetWriter.CreateAsync(pqSchema, pqMs, pqOpts))
+        var pqOpts = new global::Parquet.ParquetOptions
         {
-            pqWriter.CompressionMethod = global::Parquet.CompressionMethod.Zstd;
+            CompressionMethod = global::Parquet.CompressionMethod.Zstd,
+        };
+        pqOpts.ColumnEncodingHints[fId.Path.ToString()] = global::Parquet.EncodingHint.DeltaBinaryPacked;
+        pqOpts.ColumnEncodingHints[fCat.Path.ToString()] = global::Parquet.EncodingHint.Dictionary;
+        await using (var pqWriter = await global::Parquet.ParquetWriter.CreateAsync(pqSchema, pqMs, pqOpts))
+        {
             using var rg = pqWriter.CreateRowGroup();
-            await rg.WriteColumnAsync(new DataColumn(fId, pIds));
-            await rg.WriteColumnAsync(new DataColumn(fCat, pCats));
-            await rg.WriteColumnAsync(new DataColumn(fVal, pVals));
+            await rg.WriteAsync<int>(fId, pIds);
+            await rg.WriteAsync(fCat, pCats);
+            await rg.WriteAsync<double>(fVal, pVals);
         }
 
-        var gBatch = GlacierParquetReader.ReadBytes(pqMs.ToArray());
+        byte[] pqBytes = pqMs.ToArray();
+        using (var verifyMs = new MemoryStream(pqBytes, writable: false))
+        await using (var verifyReader = await global::Parquet.ParquetReader.CreateAsync(verifyMs))
+        {
+            var cols = verifyReader.Metadata!.RowGroups[0].Columns;
+            Assert.All(cols, c => Assert.Equal(global::Parquet.Meta.CompressionCodec.ZSTD, c.MetaData!.Codec));
+            Assert.Contains(global::Parquet.Meta.Encoding.DELTA_BINARY_PACKED, cols[0].MetaData!.Encodings);
+            Assert.Contains(cols[1].MetaData!.Encodings, e =>
+                e == global::Parquet.Meta.Encoding.RLE_DICTIONARY ||
+                e == global::Parquet.Meta.Encoding.PLAIN_DICTIONARY);
+        }
+
+        var gBatch = GlacierParquetReader.ReadBytes(pqBytes);
         Assert.Equal(120, gBatch.RowCount);
         for (int i = 0; i < 120; i++)
         {
