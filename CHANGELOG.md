@@ -2,6 +2,11 @@
 
 All notable changes to **Glacier.Formats** will be documented in this file.
 
+## Unreleased (2026-12-29)
+
+### Changed
+- Migrated `Glacier.Formats.Tests` bidirectional interop tests (`V2UpgradeTests.cs`) from `Parquet.Net 5.6.1` to `Parquet.Net 6.1.0` (`PR #47`, closes `#46`, `1cfb114`). No change to the `Glacier.Formats 2.1.0` runtime library or public API.
+
 ## v2.1.0 (2026-12-21)
 
 ### Added
